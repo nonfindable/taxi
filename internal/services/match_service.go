@@ -216,6 +216,45 @@ func (s *MatchService) requestStillDispatchable(ctx context.Context, requestID s
 	return err == nil && count == 1
 }
 
+// waitForBatchResponse blocks until the request leaves PENDING (a driver
+// accepted, or it was cancelled/expired), the batch window elapses, or the
+// context is cancelled. It returns true when the caller should STOP dispatching
+// (request no longer PENDING or gone), false when it should continue to the next
+// batch (window elapsed, still PENDING).
+//
+// This replaces a 1-second poll. It registers a wake channel BEFORE re-reading
+// status so a change landing between the read and the wait still fires (no lost
+// wakeup), and the deadline timer is a hard fallback so a missed signal costs at
+// most batchWaitSec of latency and never a hang.
+func (s *MatchService) waitForBatchResponse(ctx context.Context, requestID string, batchWaitSec int) (stop bool) {
+	if batchWaitSec <= 0 {
+		batchWaitSec = 1
+	}
+	deadline := time.NewTimer(time.Duration(batchWaitSec) * time.Second)
+	defer deadline.Stop()
+	for {
+		ch, cancel := registerDispatchWaiter(requestID)
+		var st string
+		err := s.db.QueryRowContext(ctx, `SELECT status FROM ride_requests WHERE id = ?1`, requestID).Scan(&st)
+		if err != nil || st != domain.RequestStatusPending {
+			cancel()
+			return true // accepted, cancelled, expired, or gone → stop dispatch
+		}
+		select {
+		case <-ch:
+			// Signaled that this request changed; loop to re-read status and act.
+			// The channel is single-use (closed by the signaler), so the next
+			// iteration registers a fresh one.
+		case <-deadline.C:
+			cancel()
+			return false // window elapsed, still PENDING → try the next batch
+		case <-ctx.Done():
+			cancel()
+			return true
+		}
+	}
+}
+
 func (s *MatchService) runPriorityDispatch(ctx context.Context, requestID string) {
 	var pickupLat, pickupLng, radiusKm float64
 	var status string
@@ -443,28 +482,29 @@ func (s *MatchService) runPriorityDispatch(ctx context.Context, requestID string
 			if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM request_notifications WHERE request_id = ?1 AND driver_user_id = ?2`, requestID, c.UserID).Scan(&exists); err == nil {
 				continue
 			}
-			s.lastDriverNotifMu.Lock()
-			last, ok := s.lastDriverNotif[c.UserID]
-			if ok && time.Since(last) < time.Duration(cooldownSec)*time.Second {
-				s.lastDriverNotifMu.Unlock()
-				continue
-			}
-			s.lastDriverNotif[c.UserID] = time.Now()
-			s.lastDriverNotifMu.Unlock()
-			log.Printf("dispatch_audit: request=%s batch_send driver=%d dist_km=%.3f", requestID, c.UserID, c.DistKm)
-			if s.cfg != nil && s.cfg.DispatchDebug {
-				log.Printf("dispatch_debug: request=%s try_driver=%d dist_km=%.3f", requestID, c.UserID, c.DistKm)
-			}
-			text := formatOrderMessageToDriver(c.DistKm, riderPhone, estPrice)
-			if !s.isDriverSharingLiveLocation(ctx, c.UserID) {
-				text += liveLocationOrderHint
-			}
-			// Delivery choice:
-			// - If driver is online via native app (fresh app_last_seen_at), do NOT send Telegram — app polls request_notifications.
-			// - Otherwise, send Telegram as before.
+			// An app-online driver is offered via a request_notifications row that the
+			// app polls — there is no Telegram message to spam — so the per-driver
+			// notify cooldown must NOT gate them. Gating app drivers here is exactly
+			// what starved a second near-simultaneous order: every nearby driver had
+			// just been stamped by the first order and was skipped for the second with
+			// no row written and no retry, so order B reached nobody until radius
+			// expansion ~48s later. The cooldown now applies only to Telegram sends.
 			appFresh := c.AppActive == 1 && isFreshWithin(c.AppLastAt, driverLocationFreshnessSeconds)
 			chatID, msgID := int64(0), 0
 			if !appFresh {
+				s.lastDriverNotifMu.Lock()
+				last, ok := s.lastDriverNotif[c.UserID]
+				if ok && time.Since(last) < time.Duration(cooldownSec)*time.Second {
+					s.lastDriverNotifMu.Unlock()
+					continue // do not send a second Telegram message so soon; a later pass re-offers
+				}
+				s.lastDriverNotif[c.UserID] = time.Now()
+				s.lastDriverNotifMu.Unlock()
+
+				text := formatOrderMessageToDriver(c.DistKm, riderPhone, estPrice)
+				if !s.isDriverSharingLiveLocation(ctx, c.UserID) {
+					text += liveLocationOrderHint
+				}
 				msg := tgbotapi.NewMessage(c.TelegramID, text)
 				msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(
 					tgbotapi.NewInlineKeyboardRow(
@@ -472,19 +512,20 @@ func (s *MatchService) runPriorityDispatch(ctx context.Context, requestID string
 					),
 				)
 				sentMsg, sendErr := s.bot.Send(msg)
-				chatID = c.TelegramID
 				if sendErr != nil {
+					// Do not record an offer the driver cannot see. A Telegram-only
+					// driver does not poll request_notifications, so a chat_id=0 row
+					// would just block every later re-offer of this request to them
+					// for nothing. Let the next dispatch pass or location ping retry.
 					log.Printf("match_service: send to driver %d: %v", c.TelegramID, truncateLog(sendErr.Error(), logMaxChars))
-					// For Telegram delivery failures, only keep the app polling row when HTTP live is enabled.
-					// For app-fresh drivers we already skip Telegram entirely.
-					if s.cfg == nil || !s.cfg.EnableDriverHTTPLiveLocation {
-						continue
-					}
-					chatID = 0
-					msgID = 0
-				} else {
-					msgID = sentMsg.MessageID
+					continue
 				}
+				chatID = c.TelegramID
+				msgID = sentMsg.MessageID
+			}
+			log.Printf("dispatch_audit: request=%s batch_send driver=%d dist_km=%.3f app=%v", requestID, c.UserID, c.DistKm, appFresh)
+			if s.cfg != nil && s.cfg.DispatchDebug {
+				log.Printf("dispatch_debug: request=%s try_driver=%d dist_km=%.3f app=%v", requestID, c.UserID, c.DistKm, appFresh)
 			}
 			if err := s.insertOfferNotification(ctx, requestID, c.UserID, chatID, msgID); err != nil {
 				log.Printf("match_service: insert request_notifications request=%s driver=%d: %v", requestID, c.UserID, truncateLog(err.Error(), logMaxChars))
@@ -496,16 +537,16 @@ func (s *MatchService) runPriorityDispatch(ctx context.Context, requestID string
 			ws.NotifyDispatchChangedBurst()
 		}
 
-		// Wait batchWaitSec for any driver in this batch to accept; poll every second.
-		for wait := 0; wait < batchWaitSec; wait++ {
-			time.Sleep(1 * time.Second)
-			var st string
-			if err := s.db.QueryRowContext(ctx, `SELECT status FROM ride_requests WHERE id = ?1`, requestID).Scan(&st); err != nil {
-				return
-			}
-			if st != domain.RequestStatusPending {
-				return // accepted or cancelled/expired
-			}
+		// Wait up to batchWaitSec for a driver in this batch to accept. Event-driven:
+		// block on a per-request wake channel that TryAssign / cancel / expire close
+		// the instant the request leaves PENDING, instead of polling the DB every
+		// second (which cost one round-trip per in-flight order per second). The
+		// deadline is a hard fallback so a missed signal only costs latency, never a
+		// hang; ctx.Done() ends it on shutdown. Returns from runPriorityDispatch when
+		// the request is no longer dispatchable; falls through to the next batch when
+		// the window elapses with the request still PENDING.
+		if done := s.waitForBatchResponse(ctx, requestID, batchWaitSec); done {
+			return
 		}
 
 		// Batch rotation continues to the next nearest drivers; keep request_notifications SENT so native app
@@ -538,6 +579,19 @@ func (s *MatchService) PulseDriverOnlineFromHTTP(ctx context.Context, driverUser
 	if activeTrip != "" {
 		return
 	}
+	s.PulseDriverOnlineKnownFree(ctx, driverUserID)
+}
+
+// PulseDriverOnlineKnownFree is PulseDriverOnlineFromHTTP for callers that have
+// ALREADY confirmed the driver has no active trip (POST /driver/location fetches
+// the active trip anyway), so it skips the redundant active-trip re-check — one
+// fewer round-trip on that hot path. Precondition: the caller guarantees the
+// driver has no active WAITING/ARRIVED/STARTED trip (on-trip drivers are also
+// excluded by dispatch, so a stray is_active would not surface orders anyway).
+func (s *MatchService) PulseDriverOnlineKnownFree(ctx context.Context, driverUserID int64) {
+	if s == nil || s.db == nil {
+		return
+	}
 	balanceCond := " AND d.balance > 0"
 	if s.cfg != nil && s.cfg.InfiniteDriverBalance {
 		balanceCond = ""
@@ -560,13 +614,16 @@ func (s *MatchService) PulseDriverOnlineFromHTTP(ctx context.Context, driverUser
 	// toggle: a driver who ended their shift and drove home kept receiving orders.
 	// Coming back online is an explicit act — POST /driver/online, or sharing
 	// Telegram live location — not a side effect of the phone reporting where it is.
-	_, _ = s.db.ExecContext(ctx, `
+	//
+	// The eligibility query above already confirmed the driver row exists and
+	// last_seen_at always changes, so a matched row yields RowsAffected == 1. That
+	// lets us read manual_offline from the update's effect (0 rows == manually
+	// offline) instead of a second SELECT.
+	res, _ := s.db.ExecContext(ctx, `
 		UPDATE drivers SET is_active = 1, last_seen_at = ?1
 		WHERE user_id = ?2 AND COALESCE(manual_offline, 0) = 0`, nowStr, driverUserID)
-	var manualOffline int
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(manual_offline, 0) FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&manualOffline)
-	if manualOffline == 1 {
-		return
+	if n, _ := res.RowsAffected(); n == 0 {
+		return // manually offline: leave is_active as-is and do not notify
 	}
 	s.SpawnNotifyDriverOfPendingRequests(auth.ContextWithDetachedActionSource(ctx), driverUserID)
 }
@@ -647,18 +704,22 @@ func (s *MatchService) NotifyDriverOfPendingRequests(ctx context.Context, driver
 	if s.cfg != nil && s.cfg.InfiniteDriverBalance {
 		balanceCond = ""
 	}
+	// Same driver-cancel cooldown the batch dispatch applies: a driver serving a
+	// cancellation cooldown must not be re-offered orders through their location
+	// pings either, or the cooldown is bypassed by simply moving.
+	cancelCooldownSQL := s.driverCancelCooldownSQL(ctx)
 	qApp := `
 		SELECT u.telegram_id, d.last_lat, d.last_lng,
 		       d.app_lat, d.app_lng, d.app_last_seen_at, COALESCE(d.app_location_active, 0),
 		       d.is_active, COALESCE(d.manual_offline, 0), d.last_seen_at, d.last_live_location_at, COALESCE(d.live_location_active, 0)
 		FROM drivers d JOIN users u ON u.id = d.user_id
 		WHERE d.user_id = ?1 AND d.verification_status = 'approved' AND ` + legal.SQLDriverDispatchLegalOK + `
-		  AND ((d.last_lat IS NOT NULL AND d.last_lng IS NOT NULL) OR (d.app_lat IS NOT NULL AND d.app_lng IS NOT NULL))` + balanceCond
+		  AND ((d.last_lat IS NOT NULL AND d.last_lng IS NOT NULL) OR (d.app_lat IS NOT NULL AND d.app_lng IS NOT NULL))` + balanceCond + cancelCooldownSQL
 	qTelegramOnly := `
 		SELECT u.telegram_id, d.last_lat, d.last_lng, d.is_active, COALESCE(d.manual_offline, 0), d.last_seen_at, d.last_live_location_at, COALESCE(d.live_location_active, 0)
 		FROM drivers d JOIN users u ON u.id = d.user_id
 		WHERE d.user_id = ?1 AND d.verification_status = 'approved' AND ` + legal.SQLDriverDispatchLegalOK + `
-		  AND d.last_lat IS NOT NULL AND d.last_lng IS NOT NULL` + balanceCond
+		  AND d.last_lat IS NOT NULL AND d.last_lng IS NOT NULL` + balanceCond + cancelCooldownSQL
 
 	appColsOK := true
 	var manualOffline int
@@ -1091,9 +1152,13 @@ func (s *MatchService) AdminSendOfferToDriver(ctx context.Context, requestID str
 		ws.NotifyDispatchChangedBurst()
 		return nil
 	}
+	// Refresh created_at too. The app queue only shows offers created within the
+	// last ~90s and the expiry sweep TIMEOUTs SENT rows older than that, so
+	// re-sending without resetting created_at produced a row the app driver never
+	// saw and that flipped back to TIMEOUT within seconds.
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE request_notifications
-		SET chat_id = ?1, message_id = ?2, status = ?3
+		SET chat_id = ?1, message_id = ?2, status = ?3, created_at = datetime('now')
 		WHERE request_id = ?4 AND driver_user_id = ?5`,
 		chatID, msgID, domain.NotificationStatusSent, requestID, driverUserID)
 	if err != nil {

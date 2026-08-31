@@ -64,29 +64,6 @@ func initDataFromRequest(r *http.Request, allowQuery bool) string {
 	return initData
 }
 
-// ServeWs handles GET /ws?trip_id=xxx and upgrades to WebSocket (no auth). Use ServeWsWithAuth for protected WS.
-func ServeWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	tripID := strings.TrimSpace(r.URL.Query().Get("trip_id"))
-	if tripID == "" {
-		http.Error(w, "trip_id required", http.StatusBadRequest)
-		return
-	}
-	conn, err := Upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Printf("ws: upgrade failed path=%s reason=%v", r.URL.Path, err)
-		return
-	}
-	client := &client{
-		hub:     hub,
-		conn:    conn,
-		send:    make(chan []byte, 256),
-		tripIDs: map[string]struct{}{tripID: {}},
-	}
-	client.hub.register <- client
-	safe.Go("ws_write_pump", client.writePump)
-	client.readPump()
-}
-
 // ServeWsWithAuth requires Telegram Mini App auth; only rider or assigned driver of the trip may subscribe.
 // When enableDriverIDHeader is true and init data is absent, accepts header X-Driver-Id (internal driver user id) for drivers only.
 // When riderAuth is non-nil, also accepts the native rider access JWT via Authorization: Bearer

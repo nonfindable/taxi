@@ -57,6 +57,13 @@ func notifyApprovedDrivers(ctx context.Context, db *sql.DB, driverBot *tgbotapi.
 		msg := tgbotapi.NewMessage(telegramID, "🎉 Профилингиз тасдиқланди.\n\nБуюртмалар олиш учун Telegramда жонли локацияни уланг — бошқа «онлайн» тугмаси йўқ.\n\nВидео қўлланмалар: https://t.me/+iD_MYyWnntE1NmMy")
 		if _, err := driverBot.Send(msg); err != nil {
 			log.Printf("driver_approval_notifier: send approved message user_id=%d: %v", userID, err)
+			// A blocked bot or dead chat never succeeds. Without stopping, this
+			// driver is re-queried and re-sent (and TryGrantSignupPromoOnce re-run)
+			// every 5s forever. Mark them notified so the loop moves on; if they
+			// later unblock and /start, the bot resends their approved status.
+			if isTelegramDeliveryPermanentErr(err) {
+				_, _ = db.ExecContext(ctx, `UPDATE drivers SET approval_notified = 1 WHERE user_id = ?1`, userID)
+			}
 			continue
 		}
 

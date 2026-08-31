@@ -68,7 +68,7 @@ Create a **`.env`** in the project root (optional: use [godotenv](https://github
 | `STARTING_FEE`, `PRICE_PER_KM` | Legacy/config fare when DB fare settings are absent |
 | `MATCH_RADIUS_KM`, `EXPANDED_RADIUS_KM`, `RADIUS_EXPANSION_MINUTES` | Dispatch radii |
 | `REQUEST_EXPIRES_SECONDS`, `DRIVER_SEEN_SECONDS` | Request TTL and driver visibility window |
-| `ENABLE_DRIVER_ID_HEADER` | **Default on in code** (unset = `X-Driver-Id` allowed). Set **`false`**, **`0`**, **`no`**, or **`off`** to require Telegram initData only (stricter production) |
+| `ENABLE_DRIVER_ID_HEADER` | **Default OFF in code** (`internal/config/config.go` defaults it `false`, so `X-Driver-Id` is ignored unless you opt in). Set **`true`**, **`1`**, **`yes`**, or **`on`** to allow `X-Driver-Id` for local/dev only — enabling it in production lets anyone impersonate a driver by guessing a small sequential id. See `docs/AUTH.md`. |
 | `DRIVER_AUTH_DEBUG` | `true` / `1` to log boolean flags `driver_header_path_enabled` and `x_driver_id_header_present` per path (never logs header value or ids) |
 | `ENABLE_DRIVER_HTTP_LIVE_LOCATION` | Default **on** (unset or any value except `false` / `0` / `no` / `off`): **`POST /driver/location`** refreshes **`last_live_location_at`** / **`live_location_active`** (like Telegram live) and drivers can be matched; also **records offers in the DB if Telegram `Send` fails** so **`GET /driver/available-requests`** works for web/native. Set **`false`** for legacy **Telegram-only** live semantics (HTTP updates grid / `last_seen` only). |
 | `ADMIN_BOT_TOKEN`, `ADMIN_ID` | Optional admin bot + Telegram user id for fare admin flows |
@@ -139,7 +139,7 @@ Native rider **login** and **ride requests** use **`/v1/rider/auth/...`** and **
 
 ### Trip and driver (Mini App / bots)
 
-Driver routes use **`tryDriverID`** then **`RequireDriverAuth`** (Telegram initData and/or **`X-Driver-Id`**; header path on by default, set **`ENABLE_DRIVER_ID_HEADER=false`** to disable).
+Driver routes use **`tryDriverID`** then **`RequireDriverAuth`** (Telegram initData and/or **`X-Driver-Id`**; the `X-Driver-Id` header path is **off by default** — set **`ENABLE_DRIVER_ID_HEADER=true`** to allow it for local/dev only).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -341,7 +341,7 @@ All amounts below are **promo platform credit** unless stated otherwise: **not r
 4. **Finish:** Rider and driver notifications; **promo** and **referral** grants visible in DB (`drivers.promo_balance`, `driver_ledger`).
 5. **Admin / legal:** If used, verify verification and legal acceptance flows.
 6. **Shutdown:** SIGINT/SIGTERM; process exits cleanly.
-7. **Native driver client:** **`X-Driver-Id`** is enabled by default; **`ENABLE_DRIVER_HTTP_LIVE_LOCATION`** defaults **on** so HTTP GPS counts as live for dispatch. To require Telegram live only (HTTP map pings do not set **`live_location_active`**), set **`ENABLE_DRIVER_HTTP_LIVE_LOCATION=false`**. To harden Telegram-only deploys, set **`ENABLE_DRIVER_ID_HEADER=false`**.
+7. **Native driver client:** **`X-Driver-Id`** is **off by default** (attach a driver Bearer token, or set `ENABLE_DRIVER_ID_HEADER=true` for local/dev); **`ENABLE_DRIVER_HTTP_LIVE_LOCATION`** defaults **on** so HTTP GPS counts as live for dispatch. To require Telegram live only (HTTP map pings do not set **`live_location_active`**), set **`ENABLE_DRIVER_HTTP_LIVE_LOCATION=false`**. To harden Telegram-only deploys, set **`ENABLE_DRIVER_ID_HEADER=false`**.
 
 ---
 

@@ -74,17 +74,17 @@ func main() {
 		log.Printf("accounting: signup promo backfill: %v", err)
 	}
 
-	riderBot, err := tgbotapi.NewBotAPI(cfg.RiderBotToken)
+	riderBot, err := newBotAPI(cfg.RiderBotToken)
 	if err != nil {
 		log.Fatalf("rider bot: %v", err)
 	}
-	driverBot, err := tgbotapi.NewBotAPI(cfg.DriverBotToken)
+	driverBot, err := newBotAPI(cfg.DriverBotToken)
 	if err != nil {
 		log.Fatalf("driver bot: %v", err)
 	}
 	var adminBot *tgbotapi.BotAPI
 	if cfg.AdminBotToken != "" {
-		adminBot, err = tgbotapi.NewBotAPI(cfg.AdminBotToken)
+		adminBot, err = newBotAPI(cfg.AdminBotToken)
 		if err != nil {
 			log.Printf("admin bot: %v (continuing without admin bot)", err)
 			adminBot = nil
@@ -199,6 +199,16 @@ func main() {
 	wg.Wait()
 	shutdownHTTPServer(httpServer)
 	log.Println("graceful shutdown complete")
+}
+
+// newBotAPI builds a Telegram bot whose HTTP client has a timeout. tgbotapi's
+// default client has none, so any Send/Request could block forever and freeze
+// the single goroutine that serialises that bot's updates (one stalled call
+// stops every driver's accept and every rider's request). The timeout must
+// exceed the 60s long-poll GetUpdatesChan uses (u.Timeout = 60), so 75s bounds
+// a genuine hang without ever cutting a normal long poll short.
+func newBotAPI(token string) (*tgbotapi.BotAPI, error) {
+	return tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, &http.Client{Timeout: 75 * time.Second})
 }
 
 // shutdownHTTPServer drains the API server with a hard deadline so exit cannot hang forever.

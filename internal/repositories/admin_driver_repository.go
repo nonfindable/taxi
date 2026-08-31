@@ -208,8 +208,19 @@ func (r *adminDriverRepo) UpdateVerificationStatus(ctx context.Context, driverUs
 		}
 		return err
 	}
-	_, err := r.db.ExecContext(ctx, `UPDATE drivers SET verification_status = ?1 WHERE user_id = ?2`, status, driverUserID)
-	return err
+	if _, err := r.db.ExecContext(ctx, `UPDATE drivers SET verification_status = ?1 WHERE user_id = ?2`, status, driverUserID); err != nil {
+		return err
+	}
+	if status == "approved" {
+		// Promote to role='driver' on approval (the driver-bot /start no longer
+		// clobbers role). RequireDriverAuth resolves the driver role from
+		// users.role, so an approved driver still marked 'rider' would be refused
+		// every driver route.
+		if _, err := r.db.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetDriverTelegramID returns the Telegram user id for the driver (users.telegram_id).

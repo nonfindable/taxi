@@ -1,23 +1,24 @@
 -- +goose Up
--- +goose NO TRANSACTION
 --
--- IDEMPOTENCY: this runs without a transaction, so an interruption (deploy
--- timeout, OOM kill, a network blip to Turso — which is a remote database) used
--- to leave legal_documents_old present and legal_documents half-built, with the
--- version not recorded. The next boot re-ran statement one and failed with
--- "table legal_documents_old already exists", and because the container runs
--- `migrate -up && exec ./app`, migrate failing meant the app never started —
--- a permanent crash-loop needing manual SQL against production.
+-- CRASH SAFETY: this migration REBUILDS legal_documents and legal_acceptances by
+-- renaming the live table aside, creating the new-shape table, and copying rows
+-- back. It therefore runs INSIDE a transaction (goose's default — no
+-- "NO TRANSACTION" here) so it is all-or-nothing. The earlier NO-TRANSACTION
+-- version dropped legal_documents_old BEFORE the rename, so an interruption
+-- between the rename and the copy left the only copy of every terms/privacy
+-- version behind legal_documents_old and a re-run then dropped it — destroying
+-- the documents and the consent records. A transaction removes that window
+-- entirely: a partial run rolls back and the next boot simply re-applies it.
 --
--- Every statement below is now safe to re-run: guarded renames, IF NOT EXISTS
--- creates, and INSERT OR IGNORE copies.
+-- The PRAGMA foreign_keys statements were removed with NO TRANSACTION (they
+-- cannot run inside a transaction, and both the migrate connection and the app
+-- run with FK enforcement off anyway; nothing references these tables as a
+-- parent, so the drops/renames are safe regardless).
 -- Split privacy policy into rider/user vs driver versions.
 -- - Keeps legacy privacy_policy rows/acceptances for history.
 -- - Introduces privacy_policy_user and privacy_policy_driver as new document types.
 -- - Preserves existing data by rebuilding CHECK constraints and copying rows.
 -- - Activates new policies and deactivates legacy privacy_policy.
-
-PRAGMA foreign_keys=OFF;
 
 -- Rebuild legal_documents with expanded document_type CHECK.
 DROP INDEX IF EXISTS idx_legal_documents_one_active_per_type;
@@ -124,13 +125,9 @@ YettiQanot haydovchi ma’lumotlarini xizmatni ta’minlash va haydovchini/trans
 UPDATE users SET terms_accepted = 0 WHERE role = 'rider';
 UPDATE drivers SET terms_accepted = 0;
 
-PRAGMA foreign_keys=ON;
-
 -- +goose Down
--- +goose NO TRANSACTION
 -- Revert by removing new policy types and restoring legacy shared privacy_policy as active.
-PRAGMA foreign_keys=OFF;
-
+-- Transactional (goose default); PRAGMA foreign_keys removed as in the Up.
 DELETE FROM legal_acceptances WHERE document_type IN ('privacy_policy_user','privacy_policy_driver');
 DELETE FROM legal_documents WHERE document_type IN ('privacy_policy_user','privacy_policy_driver');
 
@@ -138,5 +135,3 @@ UPDATE legal_documents
 SET is_active = 1
 WHERE document_type = 'privacy_policy'
   AND version = (SELECT MAX(version) FROM legal_documents WHERE document_type = 'privacy_policy');
-
-PRAGMA foreign_keys=ON;

@@ -187,6 +187,15 @@ func handleUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchSer
 	_ = db.QueryRowContext(ctx, `SELECT id FROM users WHERE telegram_id = ?1`, telegramID).Scan(&riderUserID)
 
 	if msg.Contact != nil {
+		// Only accept the number the user shared about THEMSELVES via the
+		// request-contact button (Contact.UserID == sender). A contact picked from
+		// the address book carries someone else's UserID (or 0); storing it as this
+		// account's phone would let an attacker register a victim's number and then
+		// receive the victim's rider-app login codes. Re-prompt for their own.
+		if msg.From == nil || msg.Contact.UserID != msg.From.ID {
+			_ = ensureRiderPhone(bot, db, chatID, telegramID)
+			return
+		}
 		handlePhoneContact(bot, db, chatID, telegramID, msg.Contact.PhoneNumber)
 		return
 	}
@@ -680,7 +689,10 @@ func handleLocation(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchS
 	}
 
 	requestID := uuid.New()
-	expiresAt := time.Now().Add(time.Duration(cfg.RequestExpiresSeconds) * time.Second)
+	// UTC "YYYY-MM-DD HH:MM:SS" text, matching datetime('now') and every other
+	// timestamp column — not a raw time.Time, which the libsql driver serializes
+	// with a TZ offset that then compares wrong against datetime('now').
+	expiresAt := time.Now().Add(time.Duration(cfg.RequestExpiresSeconds) * time.Second).UTC().Format("2006-01-02 15:04:05")
 	pickupGrid := utils.GridID(lat, lng)
 	_, err = db.ExecContext(context.Background(), `
 		INSERT INTO ride_requests (id, rider_user_id, pickup_lat, pickup_lng, radius_km, status, expires_at, pickup_grid)
@@ -888,11 +900,21 @@ func handleRequestConfirmCallback(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.
 	if cfg != nil && cfg.RequestExpiresSeconds > 0 {
 		confirmTTL = fmt.Sprintf("+%d seconds", cfg.RequestExpiresSeconds)
 	}
-	_, _ = db.ExecContext(context.Background(), `
+	// Only the first confirm dispatches. The `destination_confirmed = 0` guard
+	// makes a double tap a no-op instead of resetting the TTL and spawning a
+	// second dispatch loop for the same request.
+	res, _ := db.ExecContext(context.Background(), `
 		UPDATE ride_requests SET destination_confirmed = 1, expires_at = datetime('now', ?4)
-		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3`,
+		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3
+		  AND COALESCE(destination_confirmed, 0) = 0`,
 		requestID, riderUserID, domain.RequestStatusPending, confirmTTL)
-	if matchService != nil {
+	firstConfirm := false
+	if res != nil {
+		if n, _ := res.RowsAffected(); n == 1 {
+			firstConfirm = true
+		}
+	}
+	if firstConfirm && matchService != nil {
 		if err := matchService.BroadcastRequest(context.Background(), requestID); err != nil {
 			log.Printf("rider: broadcast request: %v", err)
 		}

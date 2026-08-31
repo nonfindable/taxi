@@ -177,7 +177,11 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	// GET /trip/:id: auth optional (legacy Mini App capability URL). Prefer Bearer / initData / trip-scoped driver_id when present.
 	tryTripDriverID := auth.TryTripScopedDriverID(db)
 	optionalTripAuth := auth.TryOptionalMiniAppAuthDriverOrRider(db, cfg.DriverBotToken, cfg.RiderBotToken)
-	r.GET("/trip/:id", tryDriverID, tryTripDriverID, tryDriverBearer, tryRiderBearer, optionalTripAuth, handlers.TripInfo(db, cfg, fareSvc))
+	// tryTripDriverID (weak, guessable ?driver_id= → ViewerOnly) runs LAST so any
+	// strong credential (X-Driver-Id when enabled, Bearer, initData) wins and keeps
+	// its full-participant identity; the query only fills the gap for anonymous
+	// capability-URL map loads, which then see coordinates but no contact PII.
+	r.GET("/trip/:id", tryDriverID, tryDriverBearer, tryRiderBearer, optionalTripAuth, tryTripDriverID, handlers.TripInfo(db, cfg, fareSvc))
 	// Mini App: try X-Driver-Id first so Start/Cancel/Finish work without initData when header is present
 	r.POST("/driver/location", tryDriverID, tryDriverBearer, driverAuth, driverActionSrc, handlers.DriverLocation(db, tripSvc, matchSvc, driverBot, hub, cfg, fareSvc))
 	// Native driver app location (additive). Does not touch Telegram location fields.
@@ -220,6 +224,16 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	return r
 }
 
+// corsMiddleware reflects the caller's Origin with Allow-Credentials: true.
+//
+// SECURITY INVARIANT — this is safe ONLY because every credential this API
+// accepts is an explicit header or query bearer (Authorization / Bearer,
+// X-Telegram-Init-Data, X-Driver-Id, X-Driver-Session, ?access_token=). There is
+// NO cookie / Set-Cookie / BasicAuth anywhere, so a browser attaches no ambient
+// credential and a hostile origin gains nothing it could not do with curl.
+// If cookie-based auth is ever introduced, reflecting arbitrary origins with
+// credentials makes every endpoint CSRF-able from any site: switch this to a
+// strict origin allowlist at the same time.
 func corsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		origin := strings.TrimSpace(c.Request.Header.Get("Origin"))

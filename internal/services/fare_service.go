@@ -3,6 +3,8 @@ package services
 import (
 	"context"
 	"database/sql"
+	"sync"
+	"time"
 
 	"taxi-mvp/internal/config"
 	"taxi-mvp/internal/models"
@@ -10,10 +12,22 @@ import (
 	"taxi-mvp/internal/utils"
 )
 
+// fareSettingsCacheTTL bounds how long a cached fare-settings row is served
+// without touching the DB. Fare settings are read on every fare calculation and
+// every driver offer poll but change only on an admin action, so caching them
+// removes a per-operation round-trip. An admin update invalidates the cache
+// immediately (same FareService instance); the TTL is the fallback so any other
+// instance still picks up a change within this window.
+const fareSettingsCacheTTL = 30 * time.Second
+
 // FareService provides fare settings (DB with config fallback) and tiered fare calculation.
 type FareService struct {
 	repo *repositories.FareSettingsRepo
 	cfg  *config.Config
+
+	mu       sync.RWMutex
+	cached   *models.FareSettings
+	cachedAt time.Time
 }
 
 // NewFareService returns a FareService.
@@ -21,27 +35,57 @@ func NewFareService(db *sql.DB, cfg *config.Config) *FareService {
 	return &FareService{repo: repositories.NewFareSettingsRepo(db), cfg: cfg}
 }
 
-// GetFareSettings returns the active fare settings from DB. If no row, returns defaults from config.
+// GetFareSettings returns the active fare settings, served from a short-TTL cache
+// when warm. If no row exists, returns (and caches) defaults from config. The
+// returned pointer is a copy, so callers cannot mutate the cached value.
 func (s *FareService) GetFareSettings(ctx context.Context) (*models.FareSettings, error) {
+	s.mu.RLock()
+	if s.cached != nil && time.Since(s.cachedAt) < fareSettingsCacheTTL {
+		cp := *s.cached
+		s.mu.RUnlock()
+		return &cp, nil
+	}
+	s.mu.RUnlock()
+
 	settings, err := s.repo.GetFareSettings(ctx)
 	if err == nil {
-		return settings, nil
+		s.storeCache(settings)
+		cp := *settings
+		return &cp, nil
 	}
 	if err == sql.ErrNoRows && s.cfg != nil {
 		pc := s.cfg.CommissionPercent
 		if pc <= 0 {
 			pc = 5
 		}
-		return &models.FareSettings{
+		defaults := &models.FareSettings{
 			ID:                1,
 			BaseFare:          int64(s.cfg.StartingFee),
 			Tier0_1Km:         int64(s.cfg.PricePerKm),
 			Tier1_2Km:         int64(s.cfg.PricePerKm),
 			Tier2PlusKm:       int64(s.cfg.PricePerKm),
 			CommissionPercent: pc,
-		}, nil
+		}
+		s.storeCache(defaults)
+		cp := *defaults
+		return &cp, nil
 	}
 	return nil, err
+}
+
+func (s *FareService) storeCache(v *models.FareSettings) {
+	s.mu.Lock()
+	s.cached = v
+	s.cachedAt = time.Now()
+	s.mu.Unlock()
+}
+
+// invalidateCache forces the next GetFareSettings to re-read from the DB. Called
+// after any admin update so a fare change takes effect immediately.
+func (s *FareService) invalidateCache() {
+	s.mu.Lock()
+	s.cached = nil
+	s.mu.Unlock()
 }
 
 // CalculateFare returns the fare (rounded integer) for the given distance_km using current tiered settings.
@@ -61,25 +105,35 @@ func (s *FareService) CalculateFare(ctx context.Context, distanceKm float64) (in
 
 // UpdateBaseFare updates base_fare. updatedBy is the admin telegram user id.
 func (s *FareService) UpdateBaseFare(ctx context.Context, value int64, updatedBy int64) (int64, error) {
-	return s.repo.UpdateBaseFare(ctx, value, updatedBy)
+	v, err := s.repo.UpdateBaseFare(ctx, value, updatedBy)
+	s.invalidateCache()
+	return v, err
 }
 
 // UpdateTier0To1 updates tier_0_1_km.
 func (s *FareService) UpdateTier0To1(ctx context.Context, value int64, updatedBy int64) (int64, error) {
-	return s.repo.UpdateTier0To1(ctx, value, updatedBy)
+	v, err := s.repo.UpdateTier0To1(ctx, value, updatedBy)
+	s.invalidateCache()
+	return v, err
 }
 
 // UpdateTier1To2 updates tier_1_2_km.
 func (s *FareService) UpdateTier1To2(ctx context.Context, value int64, updatedBy int64) (int64, error) {
-	return s.repo.UpdateTier1To2(ctx, value, updatedBy)
+	v, err := s.repo.UpdateTier1To2(ctx, value, updatedBy)
+	s.invalidateCache()
+	return v, err
 }
 
 // UpdateTier2Plus updates tier_2_plus_km.
 func (s *FareService) UpdateTier2Plus(ctx context.Context, value int64, updatedBy int64) (int64, error) {
-	return s.repo.UpdateTier2Plus(ctx, value, updatedBy)
+	v, err := s.repo.UpdateTier2Plus(ctx, value, updatedBy)
+	s.invalidateCache()
+	return v, err
 }
 
 // UpdateCommissionPercent updates commission_percent (0-100). updatedBy is the admin telegram user id.
 func (s *FareService) UpdateCommissionPercent(ctx context.Context, value int, updatedBy int64) (int64, error) {
-	return s.repo.UpdateCommissionPercent(ctx, value, updatedBy)
+	v, err := s.repo.UpdateCommissionPercent(ctx, value, updatedBy)
+	s.invalidateCache()
+	return v, err
 }

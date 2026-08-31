@@ -62,7 +62,7 @@ The backend sets the driver in the auth context so trip start/location/finish/ca
 
 **Option 2: X-Driver-Id (optional, only if you trust the client)**
 
-1. Header mode is **on by default**; only set **`ENABLE_DRIVER_ID_HEADER=false`** if you want to disable it.
+1. Header mode is **off by default** (`config.go` defaults `ENABLE_DRIVER_ID_HEADER=false`); set it **`true`** only for local/dev. This matches the note above at line 42.
 2. Client sends header **`X-Driver-Id`** (digits only): internal **`users.id`** or Telegram **`users.telegram_id`**, resolved in that order; driver must be **`verification_status = approved`**.
 3. **`TryDriverIDHeader`** runs before **`RequireDriverAuth`** on driver routes; if the header is present and invalid/unknown, the request fails with a specific **401/403** JSON error (not the generic initData string).
 4. Use this only from a trusted origin (HTTPS native app or Mini App). Do not enable in untrusted environments.

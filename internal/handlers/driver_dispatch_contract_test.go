@@ -40,7 +40,8 @@ func setupDispatchContractDB(t *testing.T) *sql.DB {
 		user_id INTEGER PRIMARY KEY,
 		last_lat REAL,
 		last_lng REAL,
-		last_seen_at TEXT
+		last_seen_at TEXT,
+		verification_status TEXT
 	);`)
 	exec(`CREATE TABLE ride_requests (
 		id TEXT PRIMARY KEY,
@@ -94,6 +95,13 @@ func seedDriverLegalOK(t *testing.T, db *sql.DB, userID int64) {
 	}
 	_, err = db.Exec(`INSERT INTO legal_acceptances (user_id, document_type, version) VALUES (?1, 'driver_terms', 1), (?1, 'privacy_policy_driver', 1)`, userID)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// TryAssign now requires an approved driver, so seed one.
+	if _, err := db.Exec(`INSERT OR IGNORE INTO drivers (user_id, verification_status) VALUES (?1, 'approved')`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE drivers SET verification_status = 'approved' WHERE user_id = ?1`, userID); err != nil {
 		t.Fatal(err)
 	}
 }

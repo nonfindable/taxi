@@ -599,7 +599,11 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 		// never phone numbers or names: the UUID travels in tracking links, query
 		// strings and logs, so it is a weak secret to hang PII on — and it never
 		// expires, so a leaked id would otherwise expose both parties forever.
-		if u != nil {
+		// A ViewerOnly identity (bare ?driver_id= on the read-only map) is not a
+		// proven participant, so it gets the map but never contact details — same
+		// rule as an anonymous caller. Only initData/Bearer participants see PII.
+		participant := u != nil && !u.ViewerOnly
+		if participant {
 			if riderPhone.Valid {
 				resp.RiderPhone = riderPhone.String
 			}
@@ -607,7 +611,7 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 				resp.RiderName = riderName.String
 			}
 		}
-		if u != nil && (riderPhone.Valid && riderPhone.String != "" || riderName.Valid && riderName.String != "") {
+		if participant && (riderPhone.Valid && riderPhone.String != "" || riderName.Valid && riderName.String != "") {
 			resp.RiderInfo = &struct {
 				Phone string `json:"phone,omitempty"`
 				Name  string `json:"name,omitempty"`
@@ -626,9 +630,10 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 			if phone == "" && driverUserPhone.Valid {
 				phone = strings.TrimSpace(driverUserPhone.String)
 			}
-			// Same rule as the rider side above: an anonymous tracking link gets the
-			// map payload (plate, car, colour) but not the driver's phone number.
-			if u == nil {
+			// Same rule as the rider side above: an anonymous tracking link — or a
+			// weak ViewerOnly ?driver_id= identity — gets the map payload (plate,
+			// car, colour) but not the driver's phone number.
+			if u == nil || u.ViewerOnly {
 				phone = ""
 			}
 			if phone != "" || strings.TrimSpace(driverCarType.String) != "" || strings.TrimSpace(driverColor.String) != "" || plate != "" {

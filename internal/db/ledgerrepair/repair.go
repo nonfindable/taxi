@@ -27,6 +27,18 @@ CREATE TABLE IF NOT EXISTS driver_ledger (
 
 const createDriverLedgerIndexSQL = `CREATE INDEX IF NOT EXISTS idx_driver_ledger_driver_created ON driver_ledger(driver_id, created_at DESC)`
 
+// driverRefTypeIDUniqueIndexSQL is the global idempotency guard added by
+// migration 042. InsertTxOrIgnore's "INSERT OR IGNORE" relies on exactly this
+// UNIQUE(driver_id, reference_type, reference_id) to make every promo/referral/
+// commission grant idempotent. The repair used to omit it (and re-create the two
+// partial indexes 042 dropped), so in the drift case this helper exists for — a
+// rebuilt driver_ledger — a retried grant could be credited twice. Create it
+// here too. If legacy duplicates exist the CREATE fails; that is logged, not
+// fatal (the duplicates need manual cleanup before idempotency is restored).
+const driverRefTypeIDUniqueIndexSQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_driver_ledger_driver_ref_type_id
+ON driver_ledger(driver_id, reference_type, reference_id)`
+
 const first3TripPromoUniqueIndexSQL = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_driver_ledger_first3_trip
 ON driver_ledger(driver_id, reference_id)
@@ -68,6 +80,9 @@ func createCanonicalDriverLedger(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, createDriverLedgerIndexSQL); err != nil {
 		return fmt.Errorf("ledgerrepair: create driver_ledger index: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, driverRefTypeIDUniqueIndexSQL); err != nil {
+		log.Printf("ledgerrepair: driver ref-type-id unique index (may fail if duplicates exist): %v", err)
+	}
 	if _, err := db.ExecContext(ctx, first3TripPromoUniqueIndexSQL); err != nil {
 		log.Printf("ledgerrepair: first3 trip promo unique index (may fail if duplicates exist): %v", err)
 	}
@@ -93,6 +108,9 @@ func Ensure(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if _, has := cols["driver_id"]; has {
+		if _, err := db.ExecContext(ctx, driverRefTypeIDUniqueIndexSQL); err != nil {
+			log.Printf("ledgerrepair: driver ref-type-id unique index: %v", err)
+		}
 		if _, err := db.ExecContext(ctx, first3TripPromoUniqueIndexSQL); err != nil {
 			log.Printf("ledgerrepair: first3 trip promo unique index: %v", err)
 		}

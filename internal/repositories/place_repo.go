@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"strings"
 
 	"taxi-mvp/internal/models"
@@ -85,11 +86,13 @@ func (r *PlaceRepo) List(ctx context.Context) ([]models.Place, error) {
 		var p models.Place
 		if legacy {
 			if err := rows.Scan(&p.ID, &p.Name, &p.Lat, &p.Lng, &p.CreatedAt); err != nil {
+				log.Printf("place_repo: scan legacy row: %v", err)
 				continue
 			}
 			p.UpdatedAt = p.CreatedAt
 		} else {
 			if err := rows.Scan(&p.ID, &p.Name, &p.Lat, &p.Lng, &p.CreatedAt, &p.UpdatedAt); err != nil {
+				log.Printf("place_repo: scan row: %v", err)
 				continue
 			}
 		}

@@ -239,9 +239,17 @@ func DriverAvailableRequests(db *sql.DB, cfg *config.Config, fareSvc *services.F
 		// reads back as WAITING.
 		var assigned *DriverAssignedTripStub
 		var tripID, status string
+		var activeCount int
 		assignCtx, assignCancel := context.WithTimeout(reqCtx, availableRequestsQueryTimeout)
+		// The active-trip count is folded in as a subquery (it used to be a second
+		// round-trip on every poll). A driver should never have more than one active
+		// trip; TryAssign now prevents it, and the count still lets us log a legacy
+		// duplicate rather than silently picking one.
 		err = db.QueryRowContext(assignCtx, `
-			SELECT t.id, t.status FROM trips t
+			SELECT t.id, t.status,
+			       (SELECT COUNT(*) FROM trips
+			          WHERE driver_user_id = ?1 AND status IN ('WAITING','ARRIVED','STARTED'))
+			FROM trips t
 			JOIN ride_requests r ON r.id = t.request_id
 			WHERE t.driver_user_id = ?1 AND t.status IN ('WAITING','ARRIVED','STARTED')
 			  AND r.status = ?2
@@ -252,25 +260,16 @@ func DriverAvailableRequests(db *sql.DB, cfg *config.Config, fareSvc *services.F
 			         END,
 			         t.id
 			LIMIT 1`,
-			driverID, domain.RequestStatusAssigned).Scan(&tripID, &status)
+			driverID, domain.RequestStatusAssigned).Scan(&tripID, &status, &activeCount)
 		assignCancel()
 		if err == nil && tripID != "" {
 			assigned = &DriverAssignedTripStub{TripID: tripID, Status: status}
+			if activeCount > 1 {
+				log.Printf("driver_dispatch: driver %d has %d active trips; serving %s (%s)", driverID, activeCount, tripID, status)
+			}
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) && writeAvailableRequestsErr(c, driverID, "assigned_trip", err) {
 			return
 		}
-
-		// A driver should never have more than one active trip. If legacy rows put
-		// them in that state, say so rather than silently picking one.
-		var activeCount int
-		countCtx, countCancel := context.WithTimeout(reqCtx, availableRequestsQueryTimeout)
-		if err := db.QueryRowContext(countCtx, `
-			SELECT COUNT(*) FROM trips
-			WHERE driver_user_id = ?1 AND status IN ('WAITING','ARRIVED','STARTED')`,
-			driverID).Scan(&activeCount); err == nil && activeCount > 1 {
-			log.Printf("driver_dispatch: driver %d has %d active trips; serving %s (%s)", driverID, activeCount, tripID, status)
-		}
-		countCancel()
 
 		// Stable balance shape. Clients were scrapping a long list of aliases to
 		// find these; total/promo/cash in so'm is the contract from here on.

@@ -48,7 +48,9 @@ jobs:
       # unreachable advisory in a transitive dependency does not block a deploy.
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          # Pinned, not @latest: a new tool release or advisory must not flip a
+          # green build red with no code change. Bump this deliberately.
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           govulncheck ./...
 
   docker:

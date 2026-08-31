@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"net/http"
 	"time"
@@ -38,6 +39,32 @@ type DriverLocationRequest struct {
 	Timestamp *int64  `json:"timestamp"` // Unix seconds (GPS fix); optional; server uses wall clock for last_seen_at / last_live_location_at
 }
 
+// loadDriverActiveTripAndLegal fetches, in ONE round-trip, the driver's active
+// trip (id+status, empty strings if none) and whether their driver legal
+// acceptances are current — folding two reads on the POST /driver/location hot
+// path into one. legalOK uses the same driver_terms + privacy_policy_driver
+// active-version COUNT as legal.Service.DriverHasActiveLegal. Extracted so this
+// non-trivial SQL is unit-tested against a DB (the handler is not).
+func loadDriverActiveTripAndLegal(ctx context.Context, db *sql.DB, driverID int64) (activeTrip, status string, legalOK bool, err error) {
+	var lo int
+	err = db.QueryRowContext(ctx, `
+		SELECT
+		  COALESCE(at.id, ''),
+		  COALESCE(at.status, ''),
+		  CASE WHEN 2 = (
+		    SELECT COUNT(*) FROM legal_acceptances la
+		    INNER JOIN legal_documents ld ON ld.document_type = la.document_type AND ld.version = la.version AND ld.is_active = 1
+		    WHERE la.user_id = ?1 AND la.document_type IN ('driver_terms','privacy_policy_driver')
+		  ) THEN 1 ELSE 0 END
+		FROM (SELECT 1) dummy
+		LEFT JOIN (
+		  SELECT id, status FROM trips WHERE driver_user_id = ?1 AND status IN ('WAITING','ARRIVED','STARTED') LIMIT 1
+		) at ON 1=1`,
+		driverID).Scan(&activeTrip, &status, &lo)
+	legalOK = lo == 1
+	return
+}
+
 // DriverLocation updates driver's last position and optionally adds a point to active trip.
 // Returns {"ok": true} or {"ok": true, "ignored": "reason"} when update is ignored. Broadcasts driver_location_update with lat, lng, distance_km, fare when trip is STARTED.
 // When driver has no active (WAITING/ARRIVED/STARTED) trip and is not manually offline, also marks driver available again
@@ -57,13 +84,12 @@ func DriverLocation(db *sql.DB, tripSvc *services.TripService, matchSvc *service
 		}
 		ctx := c.Request.Context()
 		driverID := u.UserID
-		legalSvc := legal.NewService(db)
-		var activeTrip string
-		var activeTripStatus string
-		_ = db.QueryRowContext(ctx, `
-			SELECT id, status FROM trips WHERE driver_user_id = ?1 AND status IN ('WAITING','ARRIVED','STARTED') LIMIT 1`,
-			driverID).Scan(&activeTrip, &activeTripStatus)
-		if activeTrip == "" && !legalSvc.DriverHasActiveLegal(ctx, driverID) {
+		// One query for the active trip (id+status) AND the driver legal check —
+		// folded from two separate reads on this hot ping path (fires every ~5s per
+		// online driver). legalOK is the same driver_terms + privacy_policy_driver
+		// active-version check as legal.Service.DriverHasActiveLegal.
+		activeTrip, activeTripStatus, legalOK, _ := loadDriverActiveTripAndLegal(ctx, db, driverID)
+		if activeTrip == "" && !legalOK {
 			c.JSON(http.StatusForbidden, gin.H{"error": legal.ErrCodeRequired})
 			return
 		}
@@ -84,8 +110,12 @@ func DriverLocation(db *sql.DB, tripSvc *services.TripService, matchSvc *service
 				UPDATE drivers SET last_lat = ?1, last_lng = ?2, last_seen_at = ?3, grid_id = ?4,
 					last_live_location_at = ?3, live_location_active = 1 WHERE user_id = ?5`,
 				req.Lat, req.Lng, nowStr, gridID, driverID)
-			if matchSvc != nil {
-				matchSvc.PulseDriverOnlineFromHTTP(ctx, driverID)
+			// Only pulse "online + notify pending" when the driver has no active trip.
+			// We already fetched the active trip above, so call the KnownFree variant
+			// that skips Pulse's own active-trip re-check (one fewer round-trip). This
+			// also entirely skips the pulse on every ping from a mid-trip driver.
+			if matchSvc != nil && activeTrip == "" {
+				matchSvc.PulseDriverOnlineKnownFree(ctx, driverID)
 			}
 		} else {
 			_, _ = db.ExecContext(ctx, `
@@ -107,9 +137,13 @@ func DriverLocation(db *sql.DB, tripSvc *services.TripService, matchSvc *service
 		var tripID string
 		var ignoredReason string
 		if tripSvc != nil {
-			err := db.QueryRowContext(ctx, `SELECT id FROM trips WHERE driver_user_id = ?1 AND status = ?2 LIMIT 1`,
-				driverID, domain.TripStatusStarted).Scan(&tripID)
-			if err == nil && tripID != "" {
+			// Reuse the active-trip lookup above instead of a second query: a driver
+			// has at most one active trip, so when it is STARTED it is exactly the
+			// trip AddPoint needs.
+			if activeTripStatus == domain.TripStatusStarted {
+				tripID = activeTrip
+			}
+			if tripID != "" {
 				if accReason := IgnoreReasonAccuracy(req.Accuracy); accReason != "" {
 					logger.DriverLocation(tripID, driverID, "ignored", accReason+" (trip point only)")
 					ignoredReason = accReason

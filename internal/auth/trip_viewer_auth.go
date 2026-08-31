@@ -88,6 +88,8 @@ func TryTripScopedDriverID(db *sql.DB) gin.HandlerFunc {
 			UserID:         uid,
 			TelegramUserID: 0,
 			Role:           domain.RoleDriver,
+			// Weak, guessable credential: allow the map, withhold contact PII.
+			ViewerOnly: true,
 		}))
 		c.Next()
 	}

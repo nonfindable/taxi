@@ -4,8 +4,10 @@ go 1.25.0
 
 // Pin a patched toolchain so local builds match the Docker builder image
 // (golang:1.25-alpine). Without this, `go 1.25.0` alone makes GOTOOLCHAIN=auto
-// fetch the unpatched 1.25.0 stdlib locally while production builds on 1.25.12.
-toolchain go1.25.12
+// fetch the unpatched 1.25.0 stdlib locally. 1.25.13 fixes the reachable
+// net/http, crypto/tls, net/url, encoding/xml, encoding/asn1 and x/net/idna
+// advisories that govulncheck flagged on 1.25.12.
+toolchain go1.25.13
 
 require (
 	github.com/gin-gonic/gin v1.12.0

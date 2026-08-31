@@ -117,7 +117,12 @@ func (s *RiderRequestAppService) CreatePickupRequest(ctx context.Context, riderU
 	}
 
 	reqUUID := uuid.New()
-	expiresAt := time.Now().Add(time.Duration(s.cfg.RequestExpiresSeconds) * time.Second)
+	// Write the same UTC "YYYY-MM-DD HH:MM:SS" text every other timestamp uses and
+	// that datetime('now') produces. Binding a raw time.Time lets the libsql driver
+	// serialize a TZ-offset form ("...+05:00" under a non-UTC TZ), which then
+	// compares wrong lexicographically against datetime('now') in the dispatch
+	// queries.
+	expiresAt := time.Now().Add(time.Duration(s.cfg.RequestExpiresSeconds) * time.Second).UTC().Format("2006-01-02 15:04:05")
 	pickupGrid := utils.GridID(pickupLat, pickupLng)
 
 	_, err = s.db.ExecContext(ctx, `
@@ -246,15 +251,30 @@ func (s *RiderRequestAppService) ConfirmRequest(ctx context.Context, riderUserID
 	if s.cfg != nil && s.cfg.RequestExpiresSeconds > 0 {
 		confirmTTL = fmt.Sprintf("+%d seconds", s.cfg.RequestExpiresSeconds)
 	}
+	// Only the FIRST confirm advances the request. The extra
+	// `destination_confirmed = 0` predicate makes a re-tap a no-op: without it
+	// each tap reset expires_at (a rider could keep a request alive forever) and
+	// spawned another dispatch goroutine for the same request.
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE ride_requests SET destination_confirmed = 1, expires_at = datetime('now', ?4)
-		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3`,
+		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3
+		  AND COALESCE(destination_confirmed, 0) = 0`,
 		requestID, riderUserID, domain.RequestStatusPending, confirmTTL)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		// Either not owned/PENDING, or already confirmed. Treat an already-confirmed
+		// still-dispatchable request as success (dispatch is already running) rather
+		// than surfacing a spurious error on a double tap.
+		var confirmed int
+		if qerr := s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(destination_confirmed, 0) FROM ride_requests
+			WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3`,
+			requestID, riderUserID, domain.RequestStatusPending).Scan(&confirmed); qerr == nil && confirmed == 1 {
+			return nil
+		}
 		return ErrRiderRequestConflictState
 	}
 
@@ -364,6 +384,9 @@ func (s *RiderRequestAppService) CancelRequest(ctx context.Context, riderUserID 
 			// Race: changed state between reads.
 			return nil, ErrRiderRequestConflictState
 		}
+		// Wake any dispatch loop still offering this request so it stops promptly
+		// now that the rider cancelled (event-driven dispatch; see dispatch_wake.go).
+		signalDispatchChange(requestID)
 		// Best-effort: clean up pending dispatch notifications and Telegram offer messages.
 		_ = s.cleanupDispatchNotifications(ctx, requestID)
 		return &RiderCancelResponse{

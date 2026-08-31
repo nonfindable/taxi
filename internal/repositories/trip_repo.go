@@ -101,10 +101,13 @@ func (r *TripRepo) CancelByDriver(ctx context.Context, tripID string, driverUser
 	if cancelReason != nil {
 		reason = *cancelReason
 	}
+	// Only WAITING/ARRIVED are cancellable by the driver — never STARTED. A driver
+	// who has started the ride must finish it; cancelling a started trip would
+	// skip fare and commission entirely (defense-in-depth for the service guard).
 	res, err := r.db.ExecContext(ctx, `
 		UPDATE trips SET status = ?1, cancelled_at = datetime('now'), cancelled_by = ?2, cancel_reason = ?3
-		WHERE id = ?4 AND driver_user_id = ?5 AND status IN (?6, ?7, ?8)`,
-		domain.TripStatusCancelledByDriver, "driver", reason, tripID, driverUserID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted)
+		WHERE id = ?4 AND driver_user_id = ?5 AND status IN (?6, ?7)`,
+		domain.TripStatusCancelledByDriver, "driver", reason, tripID, driverUserID, domain.TripStatusWaiting, domain.TripStatusArrived)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -161,6 +164,12 @@ func (r *TripRepo) RequeueParentRideRequest(ctx context.Context, tripID string, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return "", false
 	}
+	// Clear the prior dispatch offers for this request. Every driver who was
+	// already offered it (including everyone notified before the cancel) carries a
+	// request_notifications row, and dispatch skips any driver that already has
+	// one — so without this the requeued ride would be re-offered to nobody. A
+	// fresh dispatch pass then re-notifies the eligible drivers from scratch.
+	_, _ = r.db.ExecContext(ctx, `DELETE FROM request_notifications WHERE request_id = ?1`, requestID)
 	return requestID, true
 }
 

@@ -242,14 +242,20 @@ func (s *TripService) StartTrip(ctx context.Context, tripID string, driverUserID
 	if err := domain.ValidateTransition(current, domain.TripStatusStarted); err != nil {
 		return nil, err
 	}
-	if current == domain.TripStatusWaiting {
-		pickupLat, pickupLng, perr := s.pickupCoordsForTrip(ctx, tripID)
-		if perr != nil {
-			return nil, perr
-		}
-		if err := s.ensureDriverNearPickup(ctx, tripID, driverUserID, pickupLat, pickupLng, "start_trip"); err != nil {
-			return nil, err
-		}
+	// The metered fare begins at STARTED, so require the driver to actually be at
+	// pickup here — whether they came straight from WAITING or via ARRIVED.
+	// Arrival itself is deliberately not distance-gated (the app ignores an
+	// arrival rejection, which caused a WAITING/ARRIVED split-brain), so if start
+	// from ARRIVED also skipped the check a driver could mark arrived from
+	// anywhere and then start the meter far from the rider, billing the whole
+	// approach drive. current is guaranteed WAITING or ARRIVED by the transition
+	// check above.
+	pickupLat, pickupLng, perr := s.pickupCoordsForTrip(ctx, tripID)
+	if perr != nil {
+		return nil, perr
+	}
+	if err := s.ensureDriverNearPickup(ctx, tripID, driverUserID, pickupLat, pickupLng, "start_trip"); err != nil {
+		return nil, err
 	}
 	n, err := s.tripRepo.UpdateToStarted(ctx, tripID, driverUserID)
 	if err != nil {
@@ -985,6 +991,14 @@ func (s *TripService) CancelByDriver(ctx context.Context, tripID string, driverU
 	}
 	if err := domain.ValidateTransition(current, domain.TripStatusCancelledByDriver); err != nil {
 		return nil, err
+	}
+	if current == domain.TripStatusStarted {
+		// A started ride must be finished, not cancelled. Cancelling here would skip
+		// fare and commission entirely and requeue a rider who is already in the
+		// car. The driver bot already hides the button mid-ride; this closes the
+		// same hole on the HTTP API (POST /trip/cancel/driver).
+		logger.TripEvent("trip_cancel_driver", tripID, "rejected_started", logger.TripEventAttrs(driverUserID, 0)...)
+		return nil, domain.ErrInvalidTransition
 	}
 	n, riderUserID, err := s.tripRepo.CancelByDriver(ctx, tripID, driverUserID, nil)
 	if err != nil {

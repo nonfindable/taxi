@@ -54,6 +54,15 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 	if !legal.NewService(s.db).DriverHasActiveLegal(ctx, driverUserID) {
 		return false, "", fmt.Errorf("assignment: driver %d missing active legal acceptances", driverUserID)
 	}
+	// Only an approved driver may take a ride. Automatic dispatch already filters
+	// verification_status='approved', but accept is reachable directly (the
+	// Telegram accept button on an old message, POST /driver/accept-request), and
+	// the Telegram-initData auth path admits a pending/rejected driver — so the
+	// approval gate must also live here, at the one chokepoint every accept passes.
+	var vs sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT verification_status FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&vs); err != nil || !strings.EqualFold(strings.TrimSpace(vs.String), "approved") {
+		return false, "", fmt.Errorf("assignment: driver %d not approved", driverUserID)
+	}
 	// Single transaction: ASSIGNED status, ACCEPTED notification, and trip insert commit or roll back
 	// together, so a failed trip insert cannot leave the request stuck in ASSIGNED without a trip.
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -88,6 +97,31 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 	_, _ = tx.ExecContext(ctx, `UPDATE request_notifications SET status = ?1 WHERE request_id = ?2 AND driver_user_id = ?3`,
 		domain.NotificationStatusAccepted, requestID, driverUserID)
 
+	// A previous driver may have accepted this request then cancelled it. The
+	// requeue returns the request to PENDING but leaves the old, now-terminal
+	// trips row in place, and trips.request_id is UNIQUE — so without clearing it
+	// the INSERT below fails the unique constraint and no other driver can ever
+	// take the requeued ride (the whole tx rolls back and the request stays
+	// PENDING until it expires). The request is PENDING here, so any surviving
+	// trip for it is necessarily non-active; never delete an active trip.
+	// Best-effort: drop any GPS points belonging to that stale trip. Orphaned
+	// points are harmless (retention sweeps them) so a missing table in a minimal
+	// test schema must not fail the assignment; the trips delete below is the one
+	// that actually frees the UNIQUE request_id.
+	_, _ = tx.ExecContext(ctx, `
+		DELETE FROM trip_locations
+		WHERE trip_id IN (
+			SELECT id FROM trips
+			WHERE request_id = ?1 AND status NOT IN (?2, ?3, ?4)
+		)`,
+		requestID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted)
+	if _, err = tx.ExecContext(ctx, `
+		DELETE FROM trips
+		WHERE request_id = ?1 AND status NOT IN (?2, ?3, ?4)`,
+		requestID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted); err != nil {
+		return false, "", err
+	}
+
 	tripID = uuid.New().String()
 	// The compare-and-swap above stops two drivers taking the same request, but
 	// nothing stopped one driver taking two different requests: both offers pass
@@ -118,6 +152,10 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 	}
 	committed = true
 	log.Printf("dispatch_audit: request=%s accepted_by=%d trip_id=%s", requestID, driverUserID, tripID)
+	// Wake the dispatch loop for this request immediately: the request is now
+	// ASSIGNED, so it should stop offering to further drivers without waiting out
+	// its 1-second poll (event-driven dispatch; see services/dispatch_wake.go).
+	signalDispatchChange(requestID)
 	CloseDriverQueueOffersExcept(ctx, s.db, requestID, driverUserID, "accepted_by_other", true)
 
 	var riderTelegramID int64
@@ -299,6 +337,9 @@ func (s *AssignmentService) expireRequests(ctx context.Context) {
 	}
 
 	for _, requestID := range expiredRequestIDs {
+		// Wake any dispatch loop still offering this now-expired request so it stops
+		// promptly instead of waiting out its batch window (event-driven dispatch).
+		signalDispatchChange(requestID)
 		CloseAllDriverQueueOffers(ctx, s.db, requestID, "expired", false)
 	}
 	if len(expiredRequestIDs) > 0 {

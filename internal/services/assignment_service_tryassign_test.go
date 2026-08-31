@@ -66,6 +66,10 @@ func setupTryAssignTestDB(t *testing.T) *sql.DB {
 		rider_user_id INTEGER NOT NULL,
 		status TEXT NOT NULL
 	)`)
+	exec(`CREATE TABLE drivers (
+		user_id INTEGER PRIMARY KEY,
+		verification_status TEXT
+	)`)
 	// Driver legal acceptances so TryAssign passes the legal gate.
 	exec(`INSERT INTO legal_documents (document_type, version, is_active, content) VALUES
 		('driver_terms', 1, 1, 'x'),
@@ -73,6 +77,8 @@ func setupTryAssignTestDB(t *testing.T) *sql.DB {
 	exec(`INSERT INTO legal_acceptances (user_id, document_type, version) VALUES
 		(1, 'driver_terms', 1), (1, 'privacy_policy_driver', 1)`)
 	exec(`INSERT INTO users (id, telegram_id, role) VALUES (1, 100, 'driver')`)
+	// TryAssign requires an approved driver.
+	exec(`INSERT INTO drivers (user_id, verification_status) VALUES (1, 'approved')`)
 	return db
 }
 

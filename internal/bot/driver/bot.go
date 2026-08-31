@@ -671,6 +671,20 @@ func handleUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchSer
 	// A shared contact is only valid input for the phone step; on any other step it must not be
 	// saved as the answer (e.g. as car_type/name/color) — re-prompt for text instead.
 	if msg.Contact != nil {
+		// Only accept a contact the driver shared about THEMSELVES (Contact.UserID
+		// == sender) via the request-contact button. A contact chosen from the
+		// address book belongs to someone else; accepting it would register the
+		// driver under another person's number and then lock the real owner out
+		// ("phone already registered"). On mismatch, re-prompt the phone step.
+		if msg.From == nil || msg.Contact.UserID != msg.From.ID {
+			ctx := context.Background()
+			var uid int64
+			_ = db.QueryRowContext(ctx, `SELECT id FROM users WHERE telegram_id = ?1`, telegramID).Scan(&uid)
+			if uid != 0 {
+				sendApplicationPrompt(bot, db, chatID, uid, "phone")
+			}
+			return
+		}
 		ctx := context.Background()
 		var userID int64
 		_ = db.QueryRowContext(ctx, `SELECT id FROM users WHERE telegram_id = ?1`, telegramID).Scan(&userID)
@@ -722,6 +736,24 @@ func handleUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchSer
 	}
 }
 
+// upsertUserOnDriverStart inserts a brand-new user as role='driver' or, for an
+// existing user, updates only the referral fields — it deliberately does NOT
+// touch role, so a rider who opens the driver bot is not flipped to 'driver'
+// (role becomes 'driver' at approval instead). Returns users.id. Extracted so the
+// exact SQL is unit-tested: a Go // comment once placed inside this backtick
+// string was invalid SQLite and silently broke every /start.
+func upsertUserOnDriverStart(ctx context.Context, db *sql.DB, telegramID int64, referralCode string, referredBy interface{}) (int64, error) {
+	var userID int64
+	err := db.QueryRowContext(ctx, `
+		INSERT INTO users (telegram_id, role, referral_code, referred_by) VALUES (?1, ?2, ?3, ?4)
+		ON CONFLICT (telegram_id) DO UPDATE SET
+			referral_code = COALESCE(referral_code, excluded.referral_code),
+			referred_by = COALESCE(referred_by, excluded.referred_by)
+		RETURNING id`,
+		telegramID, domain.RoleDriver, referralCode, referredBy).Scan(&userID)
+	return userID, err
+}
+
 func handleStart(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, chatID, telegramID int64, referredBy *string) {
 	ctx := context.Background()
 	code, err := utils.GenerateReferralCode(ctx, db)
@@ -734,15 +766,7 @@ func handleStart(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, chatID, t
 	if referredBy != nil && *referredBy != "" {
 		refArg = *referredBy
 	}
-	var userID int64
-	err = db.QueryRowContext(ctx, `
-		INSERT INTO users (telegram_id, role, referral_code, referred_by) VALUES (?1, ?2, ?3, ?4)
-		ON CONFLICT (telegram_id) DO UPDATE SET
-			role = excluded.role,
-			referral_code = COALESCE(referral_code, excluded.referral_code),
-			referred_by = COALESCE(referred_by, excluded.referred_by)
-		RETURNING id`,
-		telegramID, domain.RoleDriver, code, refArg).Scan(&userID)
+	userID, err := upsertUserOnDriverStart(ctx, db, telegramID, code, refArg)
 	if err != nil {
 		log.Printf("driver: upsert user: %v", err)
 		send(bot, chatID, "❌ Рўйхатдан ўтишда хатолик юз берди.\n\nИлтимос, бир неча сониядан сўнг /start ни қайта босинг.")
@@ -1444,6 +1468,46 @@ func handleRequestLocation(bot *tgbotapi.BotAPI, db *sql.DB, chatID, telegramID 
 	}
 }
 
+// driverLiveState is the single-read snapshot the live-location handler needs.
+type driverLiveState struct {
+	userID                       int64
+	legalOK                      bool // driver_terms + privacy_policy_driver accepted at active versions
+	verStatus                    sql.NullString
+	phone, carType, color, plate sql.NullString
+	license, vehicle             sql.NullString
+	prevLat, prevLng             sql.NullFloat64
+	lastLiveAt                   sql.NullString
+	liveActive, isActive         int
+	balance                      int64
+}
+
+// loadDriverLiveState fetches the driver's full live-location state in ONE query
+// (was six separate reads). legalOK uses legal.SQLDriverDispatchLegalOK, the exact
+// same COUNT check as legal.Service.DriverHasActiveLegal. Extracted so this
+// non-trivial SQL (LEFT JOIN + correlated CASE subquery) is unit-tested — the
+// live-location handler is not otherwise exercised against a DB.
+func loadDriverLiveState(ctx context.Context, db *sql.DB, telegramID int64) (*driverLiveState, error) {
+	var s driverLiveState
+	var legalOK int
+	err := db.QueryRowContext(ctx, `
+		SELECT u.id,
+		       CASE WHEN `+legal.SQLDriverDispatchLegalOK+` THEN 1 ELSE 0 END,
+		       d.verification_status,
+		       d.phone, d.car_type, d.color, d.plate, d.license_photo_file_id, d.vehicle_doc_file_id,
+		       d.last_lat, d.last_lng, d.last_live_location_at,
+		       COALESCE(d.live_location_active, 0), COALESCE(d.is_active, 0), COALESCE(d.balance, 0)
+		FROM users u
+		LEFT JOIN drivers d ON d.user_id = u.id
+		WHERE u.telegram_id = ?1`,
+		telegramID).Scan(&s.userID, &legalOK, &s.verStatus, &s.phone, &s.carType, &s.color, &s.plate, &s.license, &s.vehicle,
+		&s.prevLat, &s.prevLng, &s.lastLiveAt, &s.liveActive, &s.isActive, &s.balance)
+	if err != nil {
+		return nil, err
+	}
+	s.legalOK = legalOK == 1
+	return &s, nil
+}
+
 // handleLiveLocationUpdate processes edited_message.location (live update or live end) or message.location with live_period (live start).
 // If loc.LivePeriod <= 0 when from edited_message, treats as live end: clears live state and sets driver offline (is_active=0).
 func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchService *services.MatchService, tripService *services.TripService, chatID, telegramID int64, loc *tgbotapi.Location, updateTime time.Time) {
@@ -1472,42 +1536,61 @@ func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Conf
 		return
 	}
 	lat, lng := loc.Latitude, loc.Longitude
-	var userID int64
-	err := db.QueryRowContext(ctx, `SELECT id FROM users WHERE telegram_id = ?1`, telegramID).Scan(&userID)
+	// One "mega" read (loadDriverLiveState): everything this handler needs about the
+	// driver in a single round-trip — internal user id, legal-OK, verification
+	// status, registration fields, previous live state, and balance. This used to be
+	// SIX separate reads, each a network hop to remote Turso, on a hot path that
+	// fires every few seconds per live-sharing driver on the single-threaded bot
+	// loop. The downstream logic keeps its original local variable names, sourced
+	// from the returned struct, so its behaviour is unchanged.
+	st, err := loadDriverLiveState(ctx, db, telegramID)
 	if err != nil {
 		if err != sql.ErrNoRows {
-			log.Printf("driver: get user (live): %v", err)
+			log.Printf("driver: get driver state (live): %v", err)
 		}
 		return
 	}
-	if !driverLegalAllowsLiveSharing(ctx, db, userID) {
+	userID := st.userID
+	legalOK := 0
+	if st.legalOK {
+		legalOK = 1
+	}
+	verStatus := st.verStatus
+	fPhone, fCar, fColor, fPlate, fLicense, fVehicle := st.phone, st.carType, st.color, st.plate, st.license, st.vehicle
+	prevLat, prevLng := st.prevLat, st.prevLng
+	lastLiveAt := st.lastLiveAt
+	prevLiveActive := st.liveActive
+	prevIsActive := st.isActive
+	balance := st.balance
+	// Legal gate (same check as driverLegalAllowsLiveSharing).
+	if legalOK != 1 {
 		blockDriverLiveForMissingLegal(ctx, bot, db, cfg, chatID, userID)
 		return
 	}
-	var verificationStatus sql.NullString
-	_ = db.QueryRowContext(ctx, `SELECT verification_status FROM drivers WHERE user_id = ?1`, userID).Scan(&verificationStatus)
-	if !verificationStatus.Valid || strings.TrimSpace(verificationStatus.String) != "approved" {
-		// Ignore live updates for unapproved drivers (no auto-online, no dispatch).
+	// Approved gate: ignore live updates for unapproved drivers (no auto-online, no dispatch).
+	approved := verStatus.Valid && strings.TrimSpace(verStatus.String) == "approved"
+	if !approved {
 		return
 	}
+	// Registration gate (same logic as isDriverFullyRegistered).
+	baseRegistered := fPhone.Valid && strings.TrimSpace(fPhone.String) != "" &&
+		fCar.Valid && strings.TrimSpace(fCar.String) != "" &&
+		fColor.Valid && strings.TrimSpace(fColor.String) != "" &&
+		fPlate.Valid && strings.TrimSpace(fPlate.String) != ""
+	hasDocs := fLicense.Valid && strings.TrimSpace(fLicense.String) != "" &&
+		fVehicle.Valid && strings.TrimSpace(fVehicle.String) != ""
+	fullyRegistered := baseRegistered && (hasDocs || approved)
+
+	gridID := utils.GridID(lat, lng)
+	nowStr := updateTime.UTC().Format("2006-01-02 15:04:05")
 
 	// During registration: only update position/live state; do not send confirmation, set online, or dispatch (rules 1–3).
-	if !isDriverFullyRegistered(ctx, db, userID) {
-		gridID := utils.GridID(lat, lng)
-		nowStr := updateTime.UTC().Format("2006-01-02 15:04:05")
+	if !fullyRegistered {
 		_, _ = db.ExecContext(ctx, `
 			UPDATE drivers SET last_lat = ?1, last_lng = ?2, last_seen_at = ?3, grid_id = ?4, last_live_location_at = ?5, live_location_active = 1 WHERE user_id = ?6`,
 			lat, lng, nowStr, gridID, nowStr, userID)
 		return
 	}
-
-	var prevLat, prevLng sql.NullFloat64
-	var lastLiveAt sql.NullString
-	var prevLiveActive int
-	_ = db.QueryRowContext(ctx, `
-		SELECT last_lat, last_lng, last_live_location_at, COALESCE(live_location_active, 0)
-		FROM drivers WHERE user_id = ?1`,
-		userID).Scan(&prevLat, &prevLng, &lastLiveAt, &prevLiveActive)
 	// Staleness must use last_live_location_at, not last_seen_at: POST /driver/location (Mini App)
 	// updates last_seen_at without touching last_live_location_at, which would make every Telegram
 	// edit look "older" than DB and skip coordinate updates / trip_point incorrectly.
@@ -1523,8 +1606,7 @@ func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Conf
 	// therefore we use `drivers.live_location_active` as the state source (reset only when stop sharing).
 	wasLiveActive := prevLiveActive == 1
 
-	gridID := utils.GridID(lat, lng)
-	nowStr := updateTime.UTC().Format("2006-01-02 15:04:05")
+	// gridID and nowStr were computed above (before the registration branch).
 	if !stale {
 		_, _ = db.ExecContext(ctx, `
 			UPDATE drivers SET last_lat = ?1, last_lng = ?2, last_seen_at = ?3, grid_id = ?4, last_live_location_at = ?5, live_location_active = 1 WHERE user_id = ?6`,
@@ -1538,37 +1620,45 @@ func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Conf
 		sendOrUpdatePinnedStatus(bot, db, cfg, chatID, userID)
 	}
 
-	// If driver has STARTED trip, add point (no chat message)
-	var startedTripID string
-	if err := db.QueryRowContext(ctx, `SELECT id FROM trips WHERE driver_user_id = ?1 AND status = ?2 LIMIT 1`, userID, domain.TripStatusStarted).Scan(&startedTripID); err == nil && startedTripID != "" && tripService != nil {
-		_, _, _ = tripService.AddPoint(ctx, startedTripID, userID, lat, lng, time.Now())
-		log.Printf("driver: live_location trip_point user_id=%d trip_id=%s lat=%.6f lng=%.6f", userID, startedTripID, lat, lng)
-		return
-	}
-	// If assigned but trip not started yet (WAITING or ARRIVED), do not treat as "no trip" for auto-online / dispatch.
-	var preStartTripID string
-	var preStartStatus string
-	if err := db.QueryRowContext(ctx, `SELECT id, status FROM trips WHERE driver_user_id = ?1 AND status IN (?2, ?3) LIMIT 1`, userID, domain.TripStatusWaiting, domain.TripStatusArrived).Scan(&preStartTripID, &preStartStatus); err == nil && preStartTripID != "" {
-		log.Printf("driver: live_location skip_dispatch user_id=%d trip_status=%s trip_id=%s", userID, preStartStatus, preStartTripID)
+	// One lookup for the driver's single active trip, then branch on status (folds
+	// two separate trip queries). STARTED → accrue a GPS point and stop; WAITING or
+	// ARRIVED → assigned but not started, so do not auto-online / dispatch; no row →
+	// the driver is free and sharing live location makes them eligible for orders.
+	var activeTripID, activeTripStatus string
+	if err := db.QueryRowContext(ctx, `SELECT id, status FROM trips WHERE driver_user_id = ?1 AND status IN (?2, ?3, ?4) LIMIT 1`,
+		userID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&activeTripID, &activeTripStatus); err == nil && activeTripID != "" {
+		if activeTripStatus == domain.TripStatusStarted {
+			if tripService != nil {
+				_, _, _ = tripService.AddPoint(ctx, activeTripID, userID, lat, lng, time.Now())
+				log.Printf("driver: live_location trip_point user_id=%d trip_id=%s lat=%.6f lng=%.6f", userID, activeTripID, lat, lng)
+			}
+			return
+		}
+		log.Printf("driver: live_location skip_dispatch user_id=%d trip_status=%s trip_id=%s", userID, activeTripStatus, activeTripID)
 		return
 	}
 
 	// No active trip: sharing live location means eligible drivers go online (balance + legal).
-	if !isDriverBalanceSufficient(ctx, db, userID, cfg) {
+	// balance came from the mega-read above; this is the same rule as isDriverBalanceSufficient.
+	balanceOK := (cfg != nil && cfg.InfiniteDriverBalance) || balance > 0
+	if !balanceOK {
 		// Tell the driver why they are sharing location but receiving nothing.
 		// Rate-limited by the same cooldown as the other live-location reminders.
 		notifyInsufficientBalanceOnce(bot, db, chatID, userID)
 	}
-	if isDriverBalanceSufficient(ctx, db, userID, cfg) && driverHasAcceptedAgreement(ctx, db, userID) {
+	// Legal was already verified at the top of this handler (the
+	// driverLegalAllowsLiveSharing gate returned otherwise) and cannot change
+	// during a single location edit, so it is not re-queried here.
+	if balanceOK {
 		onlineNowStr := updateTime.UTC().Format("2006-01-02 15:04:05")
 		if stale {
 			onlineNowStr = time.Now().UTC().Format("2006-01-02 15:04:05")
 		}
-		var prevActive int
-		_ = db.QueryRowContext(ctx, `SELECT COALESCE(is_active, 0) FROM drivers WHERE user_id = ?1`, userID).Scan(&prevActive)
 		_, _ = db.ExecContext(ctx, `UPDATE drivers SET is_active = 1, manual_offline = 0, last_seen_at = ?1 WHERE user_id = ?2`,
 			onlineNowStr, userID)
-		if prevActive == 0 && wasLiveActive {
+		// prevIsActive came from the folded read above; nothing changed is_active
+		// between there and here.
+		if prevIsActive == 0 && wasLiveActive {
 			sendOrUpdatePinnedStatus(bot, db, cfg, chatID, userID)
 		}
 		if matchService != nil {
@@ -1584,10 +1674,10 @@ func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Conf
 			}
 		}
 	} else {
-		var wasActive int
-		_ = db.QueryRowContext(ctx, `SELECT COALESCE(is_active, 0) FROM drivers WHERE user_id = ?1`, userID).Scan(&wasActive)
+		// prevIsActive from the mega-read is still current here (nothing set is_active
+		// on this branch), so no extra read is needed.
 		_, _ = db.ExecContext(ctx, `UPDATE drivers SET is_active = 0, manual_offline = 0 WHERE user_id = ?1`, userID)
-		if wasActive == 1 {
+		if prevIsActive == 1 {
 			sendOrUpdatePinnedStatus(bot, db, cfg, chatID, userID)
 		}
 		sendOfflineButLiveReminderIfNeeded(bot, db, chatID, userID)
@@ -1756,6 +1846,12 @@ func handleCallback(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchS
 			if _, err := db.ExecContext(ctx, `UPDATE drivers SET verification_status = 'approved' WHERE user_id = ?1`, driverUserID); err != nil {
 				log.Printf("driver: approve driver update error user_id=%d: %v", driverUserID, err)
 				return
+			}
+			// Promote to role='driver' at approval (the /start upsert no longer does
+			// it); RequireDriverAuth reads users.role, so an approved driver stuck on
+			// 'rider' would be refused every driver route.
+			if _, err := db.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
+				log.Printf("driver: set driver role user_id=%d: %v", driverUserID, err)
 			}
 			// Startup promotional platform credit (not withdrawable cash); ledger PROMO_GRANTED.
 			if err := accounting.TryGrantSignupPromoOnce(ctx, db, driverUserID); err != nil {

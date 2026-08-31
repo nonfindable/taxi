@@ -499,6 +499,12 @@ func handleApprovalCallback(bot *tgbotapi.BotAPI, cfg *config.Config, db *sql.DB
 			log.Printf("admin bot: approve driver update error user_id=%d: %v", driverUserID, err)
 			return
 		}
+		// Promote to role='driver' now (the driver-bot /start no longer clobbers it).
+		// RequireDriverAuth resolves the driver role from users.role, so an approved
+		// driver whose role is still 'rider' would be refused every driver route.
+		if _, err := db.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
+			log.Printf("admin bot: set driver role user_id=%d: %v", driverUserID, err)
+		}
 		if err := accounting.TryGrantSignupPromoOnce(ctx, db, driverUserID); err != nil {
 			log.Printf("admin bot: signup promo grant user_id=%d: %v", driverUserID, err)
 		}
@@ -590,6 +596,13 @@ func handlePlaceDeleteCallback(bot *tgbotapi.BotAPI, cfg *config.Config, q *tgbo
 		_, _ = bot.Request(tgbotapi.NewCallback(q.ID, ""))
 	}
 	if q == nil || q.From == nil || cfg == nil || q.From.ID != cfg.AdminID || placeRepo == nil {
+		return
+	}
+	// Telegram omits Message for callbacks on messages older than ~48h. This
+	// handler dereferences q.Message.Chat.ID below, and a bot panic here cancels
+	// the whole process by design — so guard it (every other callback handler
+	// already does).
+	if q.Message == nil {
 		return
 	}
 	idStr := strings.TrimPrefix(q.Data, "place_del:")

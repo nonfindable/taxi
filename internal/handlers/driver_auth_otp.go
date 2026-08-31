@@ -20,7 +20,11 @@ const (
 	driverOTPDigits = 6
 	// driverAuthMaxFailedAttempts is how many wrong guesses consume a login code.
 	driverAuthMaxFailedAttempts = 5
-	errDriverAuthNotRegistered  = "DRIVER_NOT_REGISTERED"
+	// driverAuthMaxCodesPerHour caps codes requested per driver per hour. The 30s
+	// cooldown alone allowed ~120 codes/hour to a victim's Telegram (each code is
+	// a fresh 5-guess brute-force window); this bounds it like the rider flow.
+	driverAuthMaxCodesPerHour  = 5
+	errDriverAuthNotRegistered = "DRIVER_NOT_REGISTERED"
 	// errDriverAuthNotApproved distinguishes "registered but pending approval"
 	// from "unknown phone": the app routes the former to a waiting screen, the
 	// latter to the Telegram registration bot.
@@ -225,6 +229,19 @@ func DriverAuthRequestCode(db *sql.DB, driverBot telegramSender) gin.HandlerFunc
 			return
 		}
 
+		// Hourly cap: without it the 30s cooldown still allows ~120 codes/hour to a
+		// victim, each opening a fresh brute-force window on the driver session.
+		var hourly int
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM driver_login_codes
+			WHERE user_id = ? AND created_at > datetime('now', '-1 hour')`,
+			userID).Scan(&hourly); err == nil && hourly >= driverAuthMaxCodesPerHour {
+			log.Printf("driver_auth_request_code_reject phone=%s user_found=%v driver_approved=%v status=%d code=%s hourly=%d",
+				maskPhoneDigits(digits), true, true, http.StatusTooManyRequests, errDriverAuthRateLimited, hourly)
+			writeAPIError(c, http.StatusTooManyRequests, errDriverAuthRateLimited, "rate limited")
+			return
+		}
+
 		code, err := generateOTP6()
 		if err != nil {
 			log.Printf("driver_auth_request_code_reject phone=%s user_found=%v driver_approved=%v status=%d code=%s detail=%v",
@@ -327,9 +344,23 @@ func DriverAuthVerifyCode(db *sql.DB, tokens *services.DriverAuthTokenService) g
 			return
 		}
 
-		_, err = db.ExecContext(ctx, `UPDATE driver_login_codes SET used = 1 WHERE id = ?`, rowID)
+		// Consume atomically and conditionally: the code is redeemed only if it is
+		// still unused, still matches, and the attempt lockout has not tripped.
+		// RowsAffected == 1 means THIS request won the code; a concurrent duplicate
+		// correct guess, or a 5th wrong guess that locked the code microseconds
+		// earlier, yields 0 and is rejected — so no more than one token can ever be
+		// issued for a code and the lockout cannot be out-raced.
+		consumeRes, err := db.ExecContext(ctx, `
+			UPDATE driver_login_codes
+			SET used = 1
+			WHERE id = ? AND used = 0 AND code = ? AND COALESCE(failed_attempts, 0) < ?`,
+			rowID, codeIn, driverAuthMaxFailedAttempts)
 		if err != nil {
 			writeAPIError(c, http.StatusInternalServerError, errDriverAuthInternal, "update failed")
+			return
+		}
+		if n, _ := consumeRes.RowsAffected(); n != 1 {
+			writeAPIError(c, http.StatusBadRequest, errDriverAuthInvalidCode, "invalid code")
 			return
 		}
 

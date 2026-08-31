@@ -19,7 +19,12 @@ import (
 // default of 2 idle connections forces a fresh handshake for nearly every query.
 // Keeping idle == open makes connections reusable instead of churning.
 const (
-	defaultMaxOpenConns    = 20
+	// 20 open connections caps concurrent DB work well below the throughput a
+	// burst of simultaneous orders needs (each order plus each driver ping is
+	// several serial round-trips to a remote database). 50 gives real headroom
+	// while staying under typical libSQL/Turso per-database connection limits.
+	// Override with DB_MAX_OPEN_CONNS for a specific plan.
+	defaultMaxOpenConns    = 50
 	defaultConnMaxLifetime = 30 * time.Minute
 	defaultConnMaxIdleTime = 5 * time.Minute
 	defaultBusyTimeoutMS   = 5000

@@ -181,6 +181,11 @@ func pickBroadcastCandidates(ctx context.Context, db *sql.DB, limit int) ([]broa
 			  )
 			  AND COALESCE(b.audience, 'all_riders') = 'all_riders'
 			  AND d.broadcast_id IS NULL
+			  -- Only deliver posts published at/after the rider joined. Without this
+			  -- a brand-new rider is fan-outed the entire historical backlog on
+			  -- their first poll (200 old posts = 200 messages in ~25s). Users with
+			  -- no created_at fall back to the old "receive everything" behavior.
+			  AND datetime(b.created_at) >= datetime(COALESCE(u.created_at, '1970-01-01 00:00:00'))
 			ORDER BY datetime(b.created_at) DESC, b.id DESC, u.id ASC
 			LIMIT ?1
 		)
@@ -279,8 +284,15 @@ func isTelegramDeliveryPermanentErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	var tgErr tgbotapi.Error
-	if errors.As(err, &tgErr) && tgErr.Code == 403 {
+	// tgbotapi returns *tgbotapi.Error (pointer); match both pointer and value so
+	// the typed 403 check actually fires instead of always falling through to the
+	// substring match.
+	var tgErrPtr *tgbotapi.Error
+	if errors.As(err, &tgErrPtr) && tgErrPtr != nil && tgErrPtr.Code == 403 {
+		return true
+	}
+	var tgErrVal tgbotapi.Error
+	if errors.As(err, &tgErrVal) && tgErrVal.Code == 403 {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -294,7 +306,13 @@ func telegramRetryAfterSeconds(err error) int {
 	if err == nil {
 		return 0
 	}
-	// Prefer typed telegram-bot-api error when available.
+	// Prefer typed telegram-bot-api error when available (returned as a pointer).
+	var tgErrPtr *tgbotapi.Error
+	if errors.As(err, &tgErrPtr) && tgErrPtr != nil {
+		if tgErrPtr.ResponseParameters.RetryAfter > 0 {
+			return tgErrPtr.ResponseParameters.RetryAfter
+		}
+	}
 	var tgErr tgbotapi.Error
 	if errors.As(err, &tgErr) {
 		if tgErr.ResponseParameters.RetryAfter > 0 {

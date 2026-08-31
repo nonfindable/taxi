@@ -14,7 +14,7 @@ This document describes the **stable wire contract** for clients that call the s
 | Variable | Default | Effect |
 |----------|---------|--------|
 | **`ENABLE_DRIVER_HTTP_LIVE_LOCATION`** | **on** by default (unset or any value except `false` / `0` / `no` / `off`) | When **on**, `POST /driver/location` refreshes **`last_live_location_at`** / **`live_location_active`** (parallel to Telegram live) and can mark the driver online for matching. Set **`false`** so HTTP updates **`last_lat` / `last_lng` / `last_seen_at` / `grid_id` only** and **Telegram** live remains required for dispatch eligibility (see **`README.md`**). |
-| **`ENABLE_DRIVER_ID_HEADER`** | on | When **on** (default), `X-Driver-Id` may authenticate drivers on HTTP (and WebSocket when initData is absent). Set to `false`, `0`, `no`, or `off` to require Telegram initData only. |
+| **`ENABLE_DRIVER_ID_HEADER`** | off | **Off by default** (`config.go` → `false`). When explicitly enabled (`true`/`1`/`yes`/`on`, local/dev only), `X-Driver-Id` may authenticate drivers on HTTP (and WebSocket when initData is absent). Leave it off in production and attach a driver Bearer token; enabling it lets anyone impersonate a driver by guessing a small sequential id. |
 | **`DRIVER_AUTH_DEBUG`** | off | Logs non-sensitive booleans about header paths; never logs header values. |
 
 Production behavior when new vars are **unset** matches existing defaults above.

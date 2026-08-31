@@ -55,6 +55,7 @@ type Hub struct {
 	register      chan *client
 	unregister    chan *client
 	broadcast     chan broadcastReq
+	revoke        chan int64 // user_id whose live sockets should be closed
 
 	seqMu sync.Mutex
 	seq   map[string]int64 // trip_id -> last sequence number
@@ -74,6 +75,7 @@ func NewHub() *Hub {
 		register:      make(chan *client),
 		unregister:    make(chan *client),
 		broadcast:     make(chan broadcastReq, 64),
+		revoke:        make(chan int64, 32),
 	}
 }
 
@@ -92,6 +94,8 @@ func (h *Hub) Run() {
 			h.removeClient(c)
 		case req := <-h.broadcast:
 			h.fanOut(req)
+		case userID := <-h.revoke:
+			h.revokeUser(userID)
 		}
 	}
 }
@@ -147,10 +151,25 @@ func (h *Hub) fanOut(req broadcastReq) {
 // the given user and closes them shortly after (single-session driver login:
 // the old device must learn it was signed out without waiting for its next
 // HTTP call). Best-effort like all hub delivery.
+// NotifySessionRevoked asks the hub loop to close a user's live sockets. The
+// actual work is done inside Run (revokeUser), never here: c.send is closed by
+// removeClient, which also runs in the loop, so doing the send anywhere else
+// races that close and panics with "send on closed channel". Best-effort — if
+// the revoke queue is momentarily full the token is already invalid in the DB,
+// so the stale socket is simply closed on its next failed auth instead.
 func (h *Hub) NotifySessionRevoked(userID int64) {
 	if h == nil || userID <= 0 {
 		return
 	}
+	select {
+	case h.revoke <- userID:
+	default:
+	}
+}
+
+// revokeUser runs only on the hub loop, so it cannot race removeClient closing
+// c.send. It pushes session_revoked to every socket of userID and closes them.
+func (h *Hub) revokeUser(userID int64) {
 	msg, err := json.Marshal(Event{Type: "session_revoked", EmittedAt: time.Now().UTC().Format(time.RFC3339)})
 	if err != nil {
 		return
