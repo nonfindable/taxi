@@ -68,8 +68,7 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 	u.Timeout = 60
 	// Be explicit: WebAppData arrives as a Message update.
 	u.AllowedUpdates = []string{"message", "callback_query"}
-	updates := bot.GetUpdatesChan(u)
-	defer bot.StopReceivingUpdates()
+	updates := updq.Poll(ctx, bot, u, "rider bot")
 
 	// Per-chat ordered workers so one rider's slow handler cannot stall every other rider.
 	disp := updq.New("rider_bot_update", riderBotWorkers, riderBotQueueSize, func(update tgbotapi.Update) {

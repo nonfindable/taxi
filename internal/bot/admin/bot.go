@@ -15,6 +15,7 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/google/uuid"
+	"taxi-mvp/internal/bot/updq"
 	"taxi-mvp/internal/cloudinary"
 	"taxi-mvp/internal/config"
 	"taxi-mvp/internal/repositories"
@@ -158,9 +159,10 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 	placeState := &placeAddState{}
 	pubState := &publishState{}
 	placeRepo := repositories.NewPlaceRepo(db)
-	updates := bot.GetUpdatesChan(tgbotapi.NewUpdate(0))
-	// Stop the long-poll goroutine on shutdown so it does not keep a getUpdates connection open.
-	defer bot.StopReceivingUpdates()
+	// Long-poll (Timeout 60) instead of the previous Timeout 0, which issued getUpdates back to back.
+	u := tgbotapi.NewUpdate(0)
+	u.Timeout = 60
+	updates := updq.Poll(ctx, bot, u, "admin bot")
 	for {
 		select {
 		case <-ctx.Done():

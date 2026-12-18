@@ -424,8 +424,7 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 60
 	u.AllowedUpdates = []string{"message", "edited_message", "callback_query"}
-	updates := bot.GetUpdatesChan(u)
-	defer bot.StopReceivingUpdates()
+	updates := updq.Poll(ctx, bot, u, "driver bot")
 
 	// Per-chat ordered workers: one driver's slow handler (document download, admin packet,
 	// Telegram send waiting out a timeout) must not stall every other driver's accept/live location.
