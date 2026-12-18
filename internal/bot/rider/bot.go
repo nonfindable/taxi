@@ -116,9 +116,10 @@ func handleUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchSer
 		telegramID = msg.From.ID
 	}
 
-	// Compact debug: confirm Render is receiving rider updates at all.
-	log.Printf("rider: update message chat_id=%d from_id=%d text_len=%d has_loc=%v has_contact=%v has_webapp=%v",
-		chatID, telegramID, len(strings.TrimSpace(msg.Text)), msg.Location != nil, msg.Contact != nil, msg.WebAppData != nil)
+	// Compact debug: confirm Render is receiving rider updates at all. Logs the
+	// message kind rather than a row of has_*=false flags, which read like errors.
+	log.Printf("rider: update message chat_id=%d from_id=%d kind=%s text_len=%d",
+		chatID, telegramID, riderMessageKind(msg), len(strings.TrimSpace(msg.Text)))
 
 	// Debug (low-noise): WebApp confirm sends a "service-like" message with empty text.
 	// Log only when text is empty and there's no other common payload, so we can confirm what's arriving.
@@ -1159,5 +1160,21 @@ func send(bot *tgbotapi.BotAPI, chatID int64, text string) {
 	m := tgbotapi.NewMessage(chatID, text)
 	if _, err := bot.Send(m); err != nil {
 		log.Printf("rider: send to %d: %v", chatID, err)
+	}
+}
+
+// riderMessageKind names what an incoming rider message carries, for logs.
+func riderMessageKind(msg *tgbotapi.Message) string {
+	switch {
+	case msg.WebAppData != nil:
+		return "webapp_data"
+	case msg.Contact != nil:
+		return "contact"
+	case msg.Location != nil:
+		return "location"
+	case strings.TrimSpace(msg.Text) != "":
+		return "text"
+	default:
+		return "other"
 	}
 }
