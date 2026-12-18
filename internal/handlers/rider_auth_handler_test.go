@@ -13,6 +13,7 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	_ "modernc.org/sqlite"
 
+	"taxi-mvp/internal/auth"
 	"taxi-mvp/internal/repositories"
 	"taxi-mvp/internal/services"
 )
@@ -25,6 +26,7 @@ func (fakeRiderBotHandler) Send(c tgbotapi.Chattable) (tgbotapi.Message, error) 
 
 func setupRiderAuthHandlerDB(t *testing.T, name string) *sql.DB {
 	t.Helper()
+	auth.ResetLoginRateLimitersForTest()
 	db, err := sql.Open("sqlite", "file:"+name+"?mode=memory&cache=shared")
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +36,8 @@ func setupRiderAuthHandlerDB(t *testing.T, name string) *sql.DB {
 			id INTEGER PRIMARY KEY,
 			role TEXT NOT NULL,
 			telegram_id INTEGER NOT NULL DEFAULT 0,
-			phone TEXT
+			phone TEXT,
+			rider_token_version INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE rider_login_codes (
 			id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -361,5 +364,69 @@ func TestRiderAuth_HourlyCapReturnsTooManyCodes(t *testing.T) {
 	code, _ := decodeErrEnvelope(t, last)
 	if code != "too_many_codes" {
 		t.Fatalf("code=%q, want too_many_codes (distinct from the per-code cooldown)", code)
+	}
+}
+
+// After logout the still-unexpired access token must stop working on
+// Bearer-protected routes immediately (not after its 60-minute TTL).
+func TestRiderAuth_LogoutRevokesAccessTokenOnProtectedRoutes(t *testing.T) {
+	db := setupRiderAuthHandlerDB(t, "rider_auth_h_logout_access")
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE users ADD COLUMN rider_app_last_seen_at TEXT`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (1, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	r, svc := newRiderAuthHandlerEngine(t, db)
+	svc.SetCodeGeneratorForTest(func() (string, error) { return "554433", nil })
+	r.GET("/v1/rider/ping", RequireRiderBearerAuth(svc, db), func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
+	if rr := postJSON(r, "/v1/rider/auth/request-code", map[string]string{"phone": "+998901234567"}, nil); rr.Code != http.StatusOK {
+		t.Fatalf("request-code status=%d", rr.Code)
+	}
+	rr := postJSON(r, "/v1/rider/auth/verify-code", map[string]string{"phone": "+998901234567", "code": "554433"}, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("verify-code status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var tok map[string]any
+	_ = json.Unmarshal(rr.Body.Bytes(), &tok)
+	bearer := map[string]string{"Authorization": "Bearer " + tok["access_token"].(string)}
+
+	ping := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/rider/ping", nil)
+		req.Header.Set("Authorization", bearer["Authorization"])
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := ping(); code != http.StatusOK {
+		t.Fatalf("pre-logout ping=%d", code)
+	}
+	if rr := postJSON(r, "/v1/rider/auth/logout", map[string]any{}, bearer); rr.Code != http.StatusOK {
+		t.Fatalf("logout status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if code := ping(); code != http.StatusUnauthorized {
+		t.Fatalf("post-logout ping=%d, want 401", code)
+	}
+}
+
+// verify-code is limited per phone across IPs; refusals keep the documented
+// 400 too_many_attempts shape and add Retry-After.
+func TestRiderAuth_VerifyCodePerPhoneRateLimit(t *testing.T) {
+	db := setupRiderAuthHandlerDB(t, "rider_auth_h_verify_rl")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (1, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := newRiderAuthHandlerEngine(t, db)
+	var rr *httptest.ResponseRecorder
+	for i := 0; i < 20; i++ {
+		rr = postJSON(r, "/v1/rider/auth/verify-code", map[string]string{"phone": "+998901234567", "code": "000000"},
+			map[string]string{"X-Forwarded-For": "203.0.113." + strconv.Itoa(i)})
+	}
+	code, _ := decodeErrEnvelope(t, rr)
+	if rr.Code != http.StatusBadRequest || code != "too_many_attempts" || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("status=%d code=%s retry-after=%q", rr.Code, code, rr.Header().Get("Retry-After"))
 	}
 }

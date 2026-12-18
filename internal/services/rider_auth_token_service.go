@@ -34,20 +34,31 @@ type RiderAuthTokens struct {
 //     is stored in rider_auth_sessions, so leaking the DB does not let an
 //     attacker present a valid refresh token.
 //
-// The HMAC secret is derived from the rider bot token (RIDER_BOT_TOKEN), which
-// is already a high-entropy secret unique to the deployment. We hash it once
-// at construction so we never feed the raw bot token into HMAC.
+// The HMAC secret is RIDER_JWT_SECRET when configured (see SetJWTSecret).
+// Legacy fallback: derived from the rider bot token (RIDER_BOT_TOKEN), hashed
+// once at construction so we never feed the raw bot token into HMAC. The
+// fallback couples JWT signing to a token that is shared with Telegram and
+// rotated for unrelated reasons, so production should set RIDER_JWT_SECRET.
 type RiderAuthTokenService struct {
 	sessions   *repositories.RiderAuthSessionsRepo
 	hmacSecret []byte
 	accessTTL  time.Duration
 	refreshTTL time.Duration
 	now        func() time.Time
+	// versionOf returns the user's current rider token version
+	// (users.rider_token_version). Access tokens carry it as "ver"; bumping the
+	// column (logout / account deletion) invalidates every outstanding access
+	// token. Nil means version 0.
+	versionOf func(ctx context.Context, userID int64) (int64, error)
 }
 
+// MinRiderJWTSecretLen is the minimum accepted length of RIDER_JWT_SECRET.
+const MinRiderJWTSecretLen = 32
+
 // NewRiderAuthTokenService constructs a token service. botToken must be the
-// rider bot token (RIDER_BOT_TOKEN); it is used as HMAC keying material for
-// access JWT signing and is never returned to clients.
+// rider bot token (RIDER_BOT_TOKEN); it is used as legacy HMAC keying material
+// for access JWT signing (unless SetJWTSecret is called) and is never returned
+// to clients.
 func NewRiderAuthTokenService(sessions *repositories.RiderAuthSessionsRepo, botToken string) *RiderAuthTokenService {
 	// Hash the bot token so we never sign with the raw secret.
 	sum := sha256.Sum256([]byte("yettiqanot-rider-auth\x00" + botToken))
@@ -58,6 +69,30 @@ func NewRiderAuthTokenService(sessions *repositories.RiderAuthSessionsRepo, botT
 		refreshTTL: 30 * 24 * time.Hour,
 		now:        time.Now,
 	}
+}
+
+// SetJWTSecret switches access-token signing to a dedicated secret
+// (RIDER_JWT_SECRET). It must be called before the service handles traffic.
+// Secrets shorter than MinRiderJWTSecretLen are rejected and the current key is
+// kept. Note: switching keys invalidates outstanding access tokens (clients
+// recover via refresh, which is DB-backed and unaffected).
+func (s *RiderAuthTokenService) SetJWTSecret(secret string) error {
+	if s == nil {
+		return errors.New("rider auth: nil token service")
+	}
+	if len(secret) < MinRiderJWTSecretLen {
+		return fmt.Errorf("rider auth: RIDER_JWT_SECRET must be at least %d bytes", MinRiderJWTSecretLen)
+	}
+	sum := sha256.Sum256([]byte("yettiqanot-rider-jwt\x00" + secret))
+	s.hmacSecret = sum[:]
+	return nil
+}
+
+func (s *RiderAuthTokenService) currentVersion(ctx context.Context, userID int64) (int64, error) {
+	if s.versionOf == nil {
+		return 0, nil
+	}
+	return s.versionOf(ctx, userID)
 }
 
 // AccessTTL returns the configured access-token lifetime. Exposed for tests.
@@ -71,7 +106,11 @@ func (s *RiderAuthTokenService) Issue(ctx context.Context, userID int64) (*Rider
 		return nil, errors.New("rider auth: invalid user id")
 	}
 	now := s.now().UTC()
-	access, err := s.signAccess(userID, now)
+	ver, err := s.currentVersion(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	access, err := s.signAccess(userID, ver, now)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +156,11 @@ func (s *RiderAuthTokenService) Refresh(ctx context.Context, refreshToken string
 	}
 	// Everything fallible happens before the transaction commits: sign the
 	// access token and generate the replacement refresh token up front.
-	access, err := s.signAccess(row.UserID, now)
+	ver, err := s.currentVersion(ctx, row.UserID)
+	if err != nil {
+		return nil, err
+	}
+	access, err := s.signAccess(row.UserID, ver, now)
 	if err != nil {
 		return nil, err
 	}
@@ -137,45 +180,57 @@ func (s *RiderAuthTokenService) Refresh(ctx context.Context, refreshToken string
 }
 
 // VerifyAccess parses an access token and returns the user id if the
-// signature is valid and the token has not expired.
+// signature is valid and the token has not expired. It is stateless: it does
+// NOT check revocation (logout / account deletion). Request authentication
+// must go through RiderAuthService.AuthenticateAccessToken / VerifyAccessToken.
 func (s *RiderAuthTokenService) VerifyAccess(token string) (int64, error) {
+	p, err := s.verifyAccessClaims(token)
+	if err != nil {
+		return 0, err
+	}
+	return p.Sub, nil
+}
+
+// verifyAccessClaims checks signature, type, subject and expiry and returns the
+// decoded payload.
+func (s *RiderAuthTokenService) verifyAccessClaims(token string) (*accessPayload, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return 0, errors.New("rider auth: empty access token")
+		return nil, errors.New("rider auth: empty access token")
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return 0, errors.New("rider auth: malformed access token")
+		return nil, errors.New("rider auth: malformed access token")
 	}
 	headerB, payloadB, sigB := parts[0], parts[1], parts[2]
 	signingInput := headerB + "." + payloadB
 	expectedSig := base64URLEncode(hmacSHA256([]byte(signingInput), s.hmacSecret))
 	if !hmac.Equal([]byte(expectedSig), []byte(sigB)) {
-		return 0, errors.New("rider auth: bad signature")
+		return nil, errors.New("rider auth: bad signature")
 	}
 	payloadJSON, err := base64URLDecode(payloadB)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	var p accessPayload
 	if err := json.Unmarshal(payloadJSON, &p); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if p.Type != "rider_access" {
-		return 0, errors.New("rider auth: wrong token type")
+		return nil, errors.New("rider auth: wrong token type")
 	}
 	if p.Sub <= 0 {
-		return 0, errors.New("rider auth: missing subject")
+		return nil, errors.New("rider auth: missing subject")
 	}
 	if s.now().UTC().Unix() >= p.Exp {
-		return 0, errors.New("rider auth: token expired")
+		return nil, errors.New("rider auth: token expired")
 	}
-	return p.Sub, nil
+	return &p, nil
 }
 
-// RevokeAllForUser is invoked by /v1/rider/auth/logout. It revokes every
-// active refresh-token row for the given user. The access token itself
-// stays valid until its short TTL elapses; that is acceptable for a 1h TTL.
+// RevokeAllForUser revokes every active refresh-token row for the given user.
+// Outstanding access tokens are invalidated separately by bumping
+// users.rider_token_version (RiderAuthService.Logout / DeleteAccount).
 func (s *RiderAuthTokenService) RevokeAllForUser(ctx context.Context, userID int64) error {
 	_, err := s.sessions.RevokeAllForUser(ctx, userID)
 	return err
@@ -192,9 +247,12 @@ type accessPayload struct {
 	Iat  int64  `json:"iat"`
 	Jti  string `json:"jti,omitempty"`
 	Type string `json:"typ"`
+	// Ver is users.rider_token_version at issue time. Tokens minted before
+	// versioning existed decode as 0, which matches the column default.
+	Ver int64 `json:"ver,omitempty"`
 }
 
-func (s *RiderAuthTokenService) signAccess(userID int64, now time.Time) (string, error) {
+func (s *RiderAuthTokenService) signAccess(userID, ver int64, now time.Time) (string, error) {
 	header := accessHeader{Alg: "HS256", Typ: "JWT"}
 	jti, err := generateOpaqueToken(8)
 	if err != nil {
@@ -206,6 +264,7 @@ func (s *RiderAuthTokenService) signAccess(userID int64, now time.Time) (string,
 		Exp:  now.Add(s.accessTTL).Unix(),
 		Jti:  jti,
 		Type: "rider_access",
+		Ver:  ver,
 	}
 	hb, err := json.Marshal(header)
 	if err != nil {

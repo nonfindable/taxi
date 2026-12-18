@@ -451,10 +451,25 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 			c.JSON(http.StatusNotFound, gin.H{"error": "trip not found"})
 			return
 		}
+		// Anonymous capability-URL reads are a live-tracking surface only. The
+		// trip UUID never expires and leaks through links and logs, so once the
+		// trip is over it must stop answering (404, same as unknown id), and while
+		// it is live it never reveals where the rider was picked up or is going.
+		// Authenticated participants (initData / Bearer / ?driver_id= viewer) are
+		// unaffected.
+		anonymous := u == nil
+		if anonymous && domain.IsTerminal(status) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "trip not found"})
+			return
+		}
 		pickup := LatLng{pickupLat.Float64, pickupLng.Float64}
 		drop := LatLng{0, 0}
 		if dropLat.Valid && dropLng.Valid {
 			drop = LatLng{dropLat.Float64, dropLng.Float64}
+		}
+		if anonymous {
+			pickup = LatLng{0, 0}
+			drop = LatLng{0, 0}
 		}
 
 		// Driver fields (best-effort, backward compatible with older DBs).

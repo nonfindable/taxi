@@ -142,10 +142,25 @@ func main() {
 	safe.GoSupervised(ctx, "retention_worker", func() { services.RunRetentionWorker(ctx, database) })
 
 	srv := server.New(database, cfg, tripSvc, matchSvc, assignSvc, driverBot, riderBot, hub, fareSvc, riderAuthSvc, riderReqAppSvc)
-	httpServer := &http.Server{Addr: cfg.APIAddr, Handler: srv}
+	// Timeouts: slow-loris and idle-connection protection. WriteTimeout must
+	// exceed the longest handler — GET /driver/available-requests long-polls up
+	// to 25s (wait_sec cap) — so 60s leaves ample headroom. WebSockets are
+	// hijacked; internal/ws resets read/write deadlines on every read/write.
+	httpServer := &http.Server{
+		Addr:              cfg.APIAddr,
+		Handler:           srv,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("api server: %v", err)
+			// Without a listener the process is useless (bots alone cannot serve
+			// the apps); shut down so the platform restarts it, instead of
+			// running headless with only a log line.
+			log.Printf("api server: %v; shutting down", err)
+			cancel()
 		}
 	}()
 

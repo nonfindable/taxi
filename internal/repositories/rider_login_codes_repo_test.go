@@ -190,3 +190,77 @@ func TestRiderLoginCodesRepo_InvalidateActiveForPhone(t *testing.T) {
 		t.Fatalf("after invalidate: want ErrRiderLoginCodeNotFound got %v", err)
 	}
 }
+
+func TestRiderLoginCodesRepo_InsertIfAllowed(t *testing.T) {
+	db := setupRiderLoginCodesDB(t)
+	defer db.Close()
+	repo := NewRiderLoginCodesRepo(db)
+	ctx := context.Background()
+	const p = "+998901234567"
+	now := time.Now().Unix()
+
+	id1, ok, err := repo.InsertIfAllowed(ctx, p, "h", "s", now+300, now, now-60, now-3600, 2)
+	if err != nil || !ok || id1 == 0 {
+		t.Fatalf("first insert: id=%d ok=%v err=%v", id1, ok, err)
+	}
+	// Within the cooldown window: refused.
+	if _, ok, err := repo.InsertIfAllowed(ctx, p, "h", "s", now+300, now, now-60, now-3600, 2); err != nil || ok {
+		t.Fatalf("cooldown: ok=%v err=%v", ok, err)
+	}
+	// Cooldown off, hourly cap 2: second allowed, third refused.
+	if _, ok, _ := repo.InsertIfAllowed(ctx, p, "h", "s", now+300, now, 0, now-3600, 2); !ok {
+		t.Fatal("second insert under cap refused")
+	}
+	if _, ok, _ := repo.InsertIfAllowed(ctx, p, "h", "s", now+300, now, 0, now-3600, 2); ok {
+		t.Fatal("hourly cap not enforced")
+	}
+	// Both throttles off.
+	if _, ok, _ := repo.InsertIfAllowed(ctx, p, "h", "s", now+300, now, 0, 0, 0); !ok {
+		t.Fatal("unthrottled insert refused")
+	}
+	// Other phone unaffected.
+	if _, ok, _ := repo.InsertIfAllowed(ctx, "+998900000000", "h", "s", now+300, now, now-60, now-3600, 2); !ok {
+		t.Fatal("other phone refused")
+	}
+}
+
+func TestRiderLoginCodesRepo_RecordFailedAttemptAndConsumeIfValid(t *testing.T) {
+	db := setupRiderLoginCodesDB(t)
+	defer db.Close()
+	repo := NewRiderLoginCodesRepo(db)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	id, err := repo.Insert(ctx, "+998901234567", "hash", "salt", now+300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		n, err := repo.RecordFailedAttempt(ctx, id, 3)
+		if err != nil || n != i {
+			t.Fatalf("attempt %d: n=%d err=%v", i, n, err)
+		}
+	}
+	// Wrong hash never consumes.
+	if won, _ := repo.ConsumeIfValid(ctx, id, "other", 3, now); won {
+		t.Fatal("mismatched hash consumed the code")
+	}
+	// Third failure reaches the limit and consumes in the same statement.
+	if n, _ := repo.RecordFailedAttempt(ctx, id, 3); n != 3 {
+		t.Fatalf("n=%d", n)
+	}
+	if won, _ := repo.ConsumeIfValid(ctx, id, "hash", 3, now); won {
+		t.Fatal("locked code redeemed")
+	}
+
+	id2, _ := repo.Insert(ctx, "+998901234567", "hash2", "salt", now+300)
+	if won, err := repo.ConsumeIfValid(ctx, id2, "hash2", 3, now); err != nil || !won {
+		t.Fatalf("valid consume: won=%v err=%v", won, err)
+	}
+	if won, _ := repo.ConsumeIfValid(ctx, id2, "hash2", 3, now); won {
+		t.Fatal("code redeemed twice")
+	}
+	id3, _ := repo.Insert(ctx, "+998901234567", "hash3", "salt", now-1)
+	if won, _ := repo.ConsumeIfValid(ctx, id3, "hash3", 3, now); won {
+		t.Fatal("expired code redeemed")
+	}
+}

@@ -22,8 +22,8 @@ func TestCanTransition(t *testing.T) {
 		{"ARRIVED->ARRIVED disallowed", TripStatusArrived, TripStatusArrived, false},
 		{"ARRIVED->WAITING disallowed", TripStatusArrived, TripStatusWaiting, false},
 		{"STARTED->FINISHED", TripStatusStarted, TripStatusFinished, true},
-		{"STARTED->CANCELLED_BY_DRIVER", TripStatusStarted, TripStatusCancelledByDriver, true},
-		{"STARTED->CANCELLED_BY_RIDER", TripStatusStarted, TripStatusCancelledByRider, true},
+		{"STARTED->CANCELLED_BY_DRIVER disallowed", TripStatusStarted, TripStatusCancelledByDriver, false},
+		{"STARTED->CANCELLED_BY_RIDER disallowed", TripStatusStarted, TripStatusCancelledByRider, false},
 		{"WAITING->FINISHED disallowed", TripStatusWaiting, TripStatusFinished, false},
 		{"STARTED->STARTED disallowed", TripStatusStarted, TripStatusStarted, false},
 		{"FINISHED->anything disallowed", TripStatusFinished, TripStatusStarted, false},
@@ -57,6 +57,7 @@ func TestValidateTransition(t *testing.T) {
 		{"invalid WAITING->FINISHED", TripStatusWaiting, TripStatusFinished, ErrInvalidTransition},
 		{"invalid FINISHED->STARTED", TripStatusFinished, TripStatusStarted, ErrInvalidTransition},
 		{"invalid STARTED->STARTED", TripStatusStarted, TripStatusStarted, ErrInvalidTransition},
+		{"invalid STARTED->CANCELLED_BY_RIDER", TripStatusStarted, TripStatusCancelledByRider, ErrInvalidTransition},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

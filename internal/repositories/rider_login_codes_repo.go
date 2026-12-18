@@ -72,6 +72,85 @@ func (r *RiderLoginCodesRepo) GetLatestActiveByPhone(ctx context.Context, phone 
 	return &row, nil
 }
 
+// InsertIfAllowed stores a new code row only if the per-phone throttles still
+// allow it, evaluated inside the same INSERT statement so concurrent requests
+// cannot all pass a separate check-then-insert. A throttle is disabled when its
+// parameter is <= 0:
+//
+//   - cooldownSince: reject if any row for phone has created_at > cooldownSince.
+//   - hourlySince/hourlyMax: reject if hourlyMax rows already exist with
+//     created_at >= hourlySince.
+//
+// created_at is set to nowUnix (the caller's clock) so the throttle windows and
+// the stored timestamps agree. Returns (id, true) on insert, (0, false) when a
+// throttle blocked it.
+func (r *RiderLoginCodesRepo) InsertIfAllowed(ctx context.Context, phone, codeHash, salt string, expiresAt, nowUnix, cooldownSince, hourlySince int64, hourlyMax int) (int64, bool, error) {
+	res, err := r.db.ExecContext(ctx, `
+		INSERT INTO rider_login_codes (phone, code_hash, salt, expires_at, created_at)
+		SELECT ?1, ?2, ?3, ?4, ?5
+		WHERE (?6 <= 0 OR NOT EXISTS (
+				SELECT 1 FROM rider_login_codes WHERE phone = ?1 AND created_at > ?6))
+		  AND (?8 <= 0 OR (
+				SELECT COUNT(*) FROM rider_login_codes WHERE phone = ?1 AND created_at >= ?7) < ?8)`,
+		phone, codeHash, salt, expiresAt, nowUnix, cooldownSince, hourlySince, hourlyMax)
+	if err != nil {
+		return 0, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return 0, false, nil
+	}
+	id, _ := res.LastInsertId()
+	return id, true, nil
+}
+
+// InvalidateOtherActiveForPhone consumes every live row for phone except keepID,
+// so only the newest code can be redeemed.
+func (r *RiderLoginCodesRepo) InvalidateOtherActiveForPhone(ctx context.Context, phone string, keepID int64) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE rider_login_codes SET consumed = 1 WHERE phone = ?1 AND consumed = 0 AND id <> ?2`, phone, keepID)
+	return err
+}
+
+// RecordFailedAttempt increments attempts and, in the same statement, consumes
+// the row once attempts reaches maxAttempts. Doing both in one UPDATE means N
+// concurrent wrong guesses each count, so the lockout cannot be out-raced.
+// Returns the attempts value after this failure (best-effort read-back).
+func (r *RiderLoginCodesRepo) RecordFailedAttempt(ctx context.Context, id int64, maxAttempts int) (int, error) {
+	if _, err := r.db.ExecContext(ctx, `
+		UPDATE rider_login_codes
+		SET attempts = attempts + 1,
+		    consumed = CASE WHEN attempts + 1 >= ?2 THEN 1 ELSE consumed END
+		WHERE id = ?1`, id, maxAttempts); err != nil {
+		return 0, err
+	}
+	var n int
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT attempts FROM rider_login_codes WHERE id = ?1`, id).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// ConsumeIfValid redeems a code atomically: the row is consumed only if it is
+// still unconsumed, unexpired, under the attempt limit and its hash matches.
+// true means THIS caller won the code; a concurrent duplicate correct guess or
+// a lockout that landed first yields false.
+func (r *RiderLoginCodesRepo) ConsumeIfValid(ctx context.Context, id int64, codeHash string, maxAttempts int, nowUnix int64) (bool, error) {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE rider_login_codes SET consumed = 1
+		WHERE id = ?1 AND consumed = 0 AND attempts < ?2 AND code_hash = ?3 AND expires_at > ?4`,
+		id, maxAttempts, codeHash, nowUnix)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // IncAttempts atomically increments the attempts counter and returns the new value.
 func (r *RiderLoginCodesRepo) IncAttempts(ctx context.Context, id int64) (int, error) {
 	if _, err := r.db.ExecContext(ctx, `

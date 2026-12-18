@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -80,6 +81,10 @@ type TripService struct {
 	// request to the dispatch pool, so it can be broadcast to other drivers.
 	// Optional; nil means the request simply waits for the expiry worker.
 	OnRequestRequeued func(requestID string)
+
+	// pointStates holds per-trip *tripPointState (AddPoint serialization and
+	// source selection). Entries are removed when the trip leaves STARTED.
+	pointStates sync.Map
 }
 
 // HubBroadcaster is the minimal interface for broadcasting trip events (optional; can be nil).
@@ -650,12 +655,95 @@ const MaxSpeedKmh = 150.0
 // impossible distance look slow enough to pass.
 const maxSegmentMeters = 5000.0
 
-// AddPoint appends a location only when trip status is STARTED. When segment is valid (movement >= 5m, speed > 2 km/h),
-// adds the segment to trips.distance_m via AddTripDistance so GET /trip/:id returns live distance.
-// Returns accepted (true if point was stored), ignoreReason (e.g. "trip not started", "movement too small"), and error.
+// TripPointSource identifies where a trip GPS point came from.
+type TripPointSource string
+
+const (
+	// TripPointSourceTelegram is a Telegram live-location update (driver bot).
+	TripPointSourceTelegram TripPointSource = "telegram"
+	// TripPointSourceApp is a native/web app ping (POST /driver/location).
+	TripPointSourceApp TripPointSource = "app"
+)
+
+// TripPointAccuracyMaxMeters is the worst reported GPS accuracy (meters) still
+// used for the trip trace and fare distance. 0 / unknown accuracy is accepted.
+const TripPointAccuracyMaxMeters = 50.0
+
+// tripPointAppPreferredWindow: while the app source has sent a point for a trip
+// within this window, Telegram live-location points for the same trip are
+// ignored. Both sources report the same car; interleaving them made every
+// Telegram/app pair a zig-zag segment and inflated the billed distance.
+const tripPointAppPreferredWindow = 30 * time.Second
+
+// tripPointState serializes AddPoint (and FinishTrip) per trip and remembers
+// when the app source last reported.
+type tripPointState struct {
+	mu             sync.Mutex
+	lastAppPointAt time.Time
+}
+
+func (s *TripService) tripPointStateFor(tripID string) *tripPointState {
+	v, _ := s.pointStates.LoadOrStore(tripID, &tripPointState{})
+	return v.(*tripPointState)
+}
+
+// forgetTripPoints drops the per-trip AddPoint state once the trip is no longer
+// STARTED, so the map does not grow for the process lifetime.
+func (s *TripService) forgetTripPoints(tripID string) {
+	s.pointStates.Delete(tripID)
+}
+
+// AddPoint records a Telegram live-location point for a STARTED trip. It is the
+// driver bot's entry point and keeps its original signature; see
+// AddPointFromSource for the rules.
 func (s *TripService) AddPoint(ctx context.Context, tripID string, driverUserID int64, lat, lng float64, ts time.Time) (accepted bool, ignoreReason string, err error) {
+	return s.AddPointFromSource(ctx, tripID, driverUserID, lat, lng, ts, TripPointSourceTelegram, 0)
+}
+
+// AddPointFromSource appends a location only when trip status is STARTED. When the segment is valid
+// (movement >= 5m, 2 < speed <= 150 km/h, <= 5 km) it is added to trips.distance_m so GET /trip/:id returns live distance.
+//
+//   - Calls for the same trip are serialized (per-trip mutex), and the previous-point read, point insert and
+//     distance increment run in one transaction, so two concurrent points can never both be measured from the
+//     same previous point (which double counted the segment).
+//   - One source per trip: while the app has reported within tripPointAppPreferredWindow, Telegram points are
+//     ignored entirely (not stored, so the trace stays a single chain). When the app goes quiet, Telegram resumes.
+//   - accuracyM > TripPointAccuracyMaxMeters is ignored for either source (0 = unknown, accepted).
+//
+// Returns accepted (true if point was stored), ignoreReason (e.g. "trip not started", "movement too small"), and error.
+func (s *TripService) AddPointFromSource(ctx context.Context, tripID string, driverUserID int64, lat, lng float64, ts time.Time, source TripPointSource, accuracyM float64) (accepted bool, ignoreReason string, err error) {
+	st := s.tripPointStateFor(tripID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	now := time.Now()
+	if source == TripPointSourceApp {
+		// Mark the app as live before the accuracy filter: a poor fix still proves
+		// the app is reporting, and Telegram must not take over the trace.
+		st.lastAppPointAt = now
+	}
+	if accuracyM > TripPointAccuracyMaxMeters {
+		logger.DriverLocation(tripID, driverUserID, "ignored", "accuracy too low")
+		return false, "accuracy too low", nil
+	}
+	if source == TripPointSourceTelegram && !st.lastAppPointAt.IsZero() && now.Sub(st.lastAppPointAt) < tripPointAppPreferredWindow {
+		logger.DriverLocation(tripID, driverUserID, "ignored", "app location preferred")
+		return false, "app location preferred", nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
 	var status string
-	err = s.db.QueryRowContext(ctx, `SELECT status FROM trips WHERE id = ?1 AND driver_user_id = ?2`, tripID, driverUserID).Scan(&status)
+	err = tx.QueryRowContext(ctx, `SELECT status FROM trips WHERE id = ?1 AND driver_user_id = ?2`, tripID, driverUserID).Scan(&status)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			logger.DriverLocation(tripID, driverUserID, "ignored", "trip not started")
@@ -664,16 +752,22 @@ func (s *TripService) AddPoint(ctx context.Context, tripID string, driverUserID 
 		return false, "", err
 	}
 	if status != domain.TripStatusStarted {
+		if domain.IsTerminal(status) {
+			s.forgetTripPoints(tripID)
+		}
 		logger.DriverLocation(tripID, driverUserID, "ignored", "trip not started")
 		return false, "trip not started", nil
 	}
 	var prevLat, prevLng float64
 	var prevTs interface{}
-	err = s.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT lat, lng, ts FROM trip_locations
-		WHERE trip_id = ?1 ORDER BY ts DESC LIMIT 1`,
+		WHERE trip_id = ?1 ORDER BY ts DESC, id DESC LIMIT 1`,
 		tripID).Scan(&prevLat, &prevLng, &prevTs)
 	hasPrev := (err == nil)
+	if err != nil && err != sql.ErrNoRows {
+		return false, "", err
+	}
 	if hasPrev {
 		movementM := utils.HaversineMeters(prevLat, prevLng, lat, lng)
 		if movementM < 5 {
@@ -683,8 +777,7 @@ func (s *TripService) AddPoint(ctx context.Context, tripID string, driverUserID 
 	}
 	// Store ts in DB-friendly format so SELECT returns parseable value (SQLite TEXT).
 	tsStr := ts.UTC().Format("2006-01-02 15:04:05")
-	_, err = s.db.ExecContext(ctx, `INSERT INTO trip_locations (trip_id, lat, lng, ts) VALUES (?1, ?2, ?3, ?4)`, tripID, lat, lng, tsStr)
-	if err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO trip_locations (trip_id, lat, lng, ts) VALUES (?1, ?2, ?3, ?4)`, tripID, lat, lng, tsStr); err != nil {
 		return false, "", err
 	}
 	if hasPrev {
@@ -712,14 +805,20 @@ func (s *TripService) AddPoint(ctx context.Context, tripID string, driverUserID 
 				tripID, driverUserID, segmentM, durationSec, speedKmh)
 		default:
 			addM := int64(math.Round(segmentM))
-			n, upErr := s.tripRepo.AddTripDistance(ctx, tripID, addM)
+			res, upErr := tx.ExecContext(ctx, `UPDATE trips SET distance_m = distance_m + ?1 WHERE id = ?2 AND status = ?3`,
+				addM, tripID, domain.TripStatusStarted)
 			if upErr != nil {
-				log.Printf("trip_service: AddPoint distance_m update failed: %v", tripErrStr(upErr))
-			} else if n == 0 {
+				return false, "", fmt.Errorf("trip_service: AddPoint distance_m update: %w", upErr)
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
 				log.Printf("trip_service: AddPoint distance_m update affected 0 rows (trip=%s)", tripID)
 			}
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return false, "", err
+	}
+	committed = true
 	return true, "", nil
 }
 
@@ -771,12 +870,34 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 	if err := domain.ValidateTransition(current, domain.TripStatusFinished); err != nil {
 		return nil, err
 	}
+
+	// Hold the trip's AddPoint lock for the whole finish so no GPS point can add
+	// distance between the distance_m read below and the FINISHED update; once
+	// FINISHED, AddPoint rejects further points. distance_m is read inside the
+	// transaction so the fare is computed from the final, committed value.
+	pointState := s.tripPointStateFor(tripID)
+	pointState.mu.Lock()
+	defer pointState.mu.Unlock()
+	defer s.forgetTripPoints(tripID)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
 	var distanceM int64
 	var riderUserID int64
-	err = s.db.QueryRowContext(ctx, `SELECT distance_m, rider_user_id FROM trips WHERE id = ?1 AND driver_user_id = ?2 AND status = ?3`,
+	err = tx.QueryRowContext(ctx, `SELECT distance_m, rider_user_id FROM trips WHERE id = ?1 AND driver_user_id = ?2 AND status = ?3`,
 		tripID, driverUserID, domain.TripStatusStarted).Scan(&distanceM, &riderUserID)
 	if err != nil {
 		if err == sql.ErrNoRows {
+			_ = tx.Rollback()
 			current, _ = s.tripRepo.GetStatus(ctx, tripID)
 			if current == domain.TripStatusFinished {
 				return &TripActionResult{Result: "noop", Status: domain.TripStatusFinished}, nil
@@ -806,7 +927,7 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 	// it to zero and drivers would still be charged the 5% default on every trip.
 	// FareService already substitutes a default when no fare_settings row exists,
 	// so whatever it returns is the configured value.
-	pc := 5
+	pc := 5 // only used if fare settings cannot be loaded at all (CalculateFare above would already have failed)
 	if s.fareSvc != nil {
 		if settings, err := s.fareSvc.GetFareSettings(ctx); err == nil && settings != nil {
 			pc = settings.CommissionPercent
@@ -824,23 +945,16 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 	var commission int64
 	if s.cfg != nil && fareAmount > 0 && !inf {
 		commission = (fareAmount * int64(pc)) / 100
+	} else if s.cfg == nil && fareAmount > 0 {
+		// No config wired (tests / misconfigured wiring): commission is skipped,
+		// as before, but make it visible rather than silently waiving it.
+		log.Printf("trip_service: finish trip_id=%s driver_user_id=%d fare=%d: no config, commission skipped", tripID, driverUserID, fareAmount)
 	}
 
 	var pay accounting.PaymentTXInserter
 	if s.payments != nil {
 		pay = s.payments
 	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
 
 	n, err := s.tripRepo.UpdateToFinishedTx(ctx, tx, tripID, driverUserID, fareAmount, riderBonusUsed)
 	if err != nil {
@@ -976,7 +1090,7 @@ func formatDriverTripCompletionMessage(distanceM, fareAmount int64) string {
 	return fmt.Sprintf("✅ Сафар тугади.\n\n📏 Масофа: %.2f км\n💰 Нарх: %s сўм\n\n📍 Янги буюртмалар фақат жонли локация орқали келади.", km, utils.FormatSoM(fareAmount))
 }
 
-// CancelByDriver sets trip to CANCELLED_BY_DRIVER when status is WAITING or STARTED. Idempotent if already CANCELLED_BY_DRIVER.
+// CancelByDriver sets trip to CANCELLED_BY_DRIVER when status is WAITING or ARRIVED (never STARTED). Idempotent if already CANCELLED_BY_DRIVER.
 func (s *TripService) CancelByDriver(ctx context.Context, tripID string, driverUserID int64) (*TripActionResult, error) {
 	current, err := s.tripRepo.GetStatus(ctx, tripID)
 	if err != nil {
@@ -1067,11 +1181,14 @@ func (s *TripService) CancelByDriver(ctx context.Context, tripID string, driverU
 		s.hub.BroadcastToTrip(tripID, ws.Event{Type: "trip_cancelled", TripStatus: domain.TripStatusCancelledByDriver, Payload: map[string]string{"by": "driver"}})
 		s.forgetTripSeq(tripID)
 	}
+	s.forgetTripPoints(tripID)
 	logger.TripEvent("trip_cancel_driver", tripID, "updated", logger.TripEventAttrs(driverUserID, riderUserID)...)
 	return &TripActionResult{Result: "updated", Status: domain.TripStatusCancelledByDriver}, nil
 }
 
-// CancelByRider sets trip to CANCELLED_BY_RIDER when status is WAITING or STARTED. Idempotent if already CANCELLED_BY_RIDER.
+// CancelByRider sets trip to CANCELLED_BY_RIDER when status is WAITING or ARRIVED. Idempotent if already CANCELLED_BY_RIDER.
+// A STARTED trip cannot be cancelled by the rider (domain.ErrInvalidTransition): the ride is under way and must be
+// finished by the driver so fare and commission are settled. Handlers map ErrInvalidTransition to 409.
 func (s *TripService) CancelByRider(ctx context.Context, tripID string, riderUserID int64) (*TripActionResult, error) {
 	current, err := s.tripRepo.GetStatus(ctx, tripID)
 	if err != nil {
@@ -1110,10 +1227,11 @@ func (s *TripService) CancelByRider(ctx context.Context, tripID string, riderUse
 		s.hub.BroadcastToTrip(tripID, ws.Event{Type: "trip_cancelled", TripStatus: domain.TripStatusCancelledByRider, Payload: map[string]string{"by": "rider"}})
 		s.forgetTripSeq(tripID)
 	}
+	s.forgetTripPoints(tripID)
 	logger.TripEvent("trip_cancel_rider", tripID, "updated", logger.TripEventAttrs(driverUserID, riderUserID)...)
 
 	// Abuse tracking: count only rider cancellations after driver acceptance.
-	if driverUserID != 0 && (current == domain.TripStatusWaiting || current == domain.TripStatusArrived || current == domain.TripStatusStarted) {
+	if driverUserID != 0 && (current == domain.TripStatusWaiting || current == domain.TripStatusArrived) {
 		if penalty, err := abuse.RecordRiderAbuseEvent(ctx, s.db, riderUserID, tripID, time.Now()); err != nil {
 			log.Printf("rider_abuse: record_failed trip_id=%s rider_user_id=%d err=%v", tripID, riderUserID, tripErrStr(err))
 		} else if penalty != nil && penalty.ShouldWarn && s.riderBot != nil {

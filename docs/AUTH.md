@@ -96,3 +96,39 @@ the other.
 
 Rider refresh tokens rotate: `POST /v1/rider/auth/refresh` revokes the presented token
 and returns a new pair, so the client must persist the new refresh token.
+
+## Rider access tokens: signing key and revocation
+
+- **`RIDER_JWT_SECRET`** (env, **at least 32 bytes**, e.g. `openssl rand -hex 32`) signs
+  native rider access JWTs. A shorter value fails startup. When unset, the server falls
+  back to the legacy key derived from `RIDER_BOT_TOKEN` and logs a `SECURITY WARNING` at
+  startup — set it in production so JWT signing is not tied to a Telegram bot token.
+  Setting or rotating it invalidates outstanding **access** tokens only; refresh tokens
+  are DB-backed and keep working, so the apps recover with one
+  `POST /v1/rider/auth/refresh`.
+- **Revocation.** Each access token carries `ver` = `users.rider_token_version`
+  (migration 069). `POST /v1/rider/auth/logout` and `DELETE /v1/rider/account` revoke
+  all refresh tokens, bump the version (every outstanding access token is rejected
+  immediately — HTTP, optional `GET /trip/:id` Bearer and `GET /ws` upgrade), close the
+  rider's live trip WebSockets (`{"type":"session_revoked"}`) and drop unredeemed WS
+  tickets. Deleted (anonymized, `telegram_id < 0`) accounts always fail rider auth.
+
+## Login rate limits
+
+In-process, per-instance limits (`internal/auth/ratelimit.go`) on top of the DB-backed
+per-code 5-attempt lockout and per-phone code caps:
+
+| Endpoint | Limit | Refusal |
+|---|---|---|
+| `POST /auth/request-code` (driver) | 20 / 10 min per IP | 429 `RATE_LIMITED` + `Retry-After` |
+| `POST /auth/verify-code` (driver) | 30 / 10 min per IP, 15 / 10 min per phone | 429 `RATE_LIMITED` + `Retry-After` |
+| `POST /v1/rider/auth/request-code` | 20 / 10 min per IP | 429 `code_recently_sent` + `Retry-After` (documented shape) |
+| `POST /v1/rider/auth/verify-code` | 30 / 10 min per IP, 15 / 10 min per phone | 400 `too_many_attempts` + `Retry-After` (documented shape) |
+| Admin API (`Authorization: Bearer`) | 10 failed attempts / 15 min per IP | 429 |
+
+Driver `verify-code` answers unknown / not-approved phones with the same
+`400 INVALID_CODE` as a wrong code (no registration oracle); `request-code` still
+returns `DRIVER_NOT_REGISTERED` / `DRIVER_NOT_APPROVED`, which the app routes on.
+Driver OTPs are stored as salted SHA-256 (`s1$<salt>$<digest>`), never in plaintext.
+
+`ADMIN_API_TOKEN` shorter than 32 characters disables the admin API (logged at startup).

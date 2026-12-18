@@ -3,6 +3,7 @@ package repositories
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -16,6 +17,7 @@ type AdminDriverRepository interface {
 	GetDriverByID(ctx context.Context, id int64) (*models.Driver, error)
 	SetDriverBalance(ctx context.Context, id int64, newBalance int64) error
 	UpdateVerificationStatus(ctx context.Context, driverUserID int64, status string) error
+	GetDriverVerificationStatus(ctx context.Context, driverUserID int64) (string, error)
 	GetDriverTelegramID(ctx context.Context, driverUserID int64) (int64, error)
 }
 
@@ -186,41 +188,81 @@ func (r *adminDriverRepo) SetDriverBalance(ctx context.Context, id int64, newBal
 	return tx.Commit()
 }
 
-// UpdateVerificationStatus sets verification_status. For "rejected", also clears document file_ids and sets application_step to restart doc upload.
+// ErrVerificationNotPending is returned by UpdateVerificationStatus when the driver's application is not
+// awaiting review (already approved/rejected, never submitted, or the driver does not exist). Nothing is changed.
+var ErrVerificationNotPending = errors.New("driver verification is not pending")
+
+// verificationPendingSQL matches applications awaiting an admin decision. The driver bot writes
+// 'pending_approval'; 'pending' is the documented legacy spelling.
+const verificationPendingSQL = `verification_status IN ('pending', 'pending_approval')`
+
+// UpdateVerificationStatus approves or rejects a pending application. The status change is guarded by
+// verification_status being pending (compare-and-set), so a late or double click cannot approve a
+// rejected driver, reject an approved one, or run the side effects twice; ErrVerificationNotPending is
+// returned when the guard does not match. For "rejected", also clears document file_ids, restarts the
+// doc upload step and bumps rejection_count/last_rejected_at. For "approved", promotes users.role to
+// 'driver' in the same transaction.
 func (r *adminDriverRepo) UpdateVerificationStatus(ctx context.Context, driverUserID int64, status string) error {
+	if status != "approved" && status != "rejected" {
+		return fmt.Errorf("invalid verification status %q", status)
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var res sql.Result
 	if status == "rejected" {
 		// Documents are cleared so the driver re-submits, but keep a counter and a
 		// timestamp: without them a re-application looks identical to a first-time
 		// one, and a rejected applicant could cycle through indefinitely with each
 		// review starting from zero knowledge.
-		_, err := r.db.ExecContext(ctx, `
+		res, err = tx.ExecContext(ctx, `
 			UPDATE drivers SET verification_status = 'rejected', license_photo_file_id = NULL, vehicle_doc_file_id = NULL,
 			                   application_step = 'license_photo', application_admin_sent = 0,
 			                   rejection_count = COALESCE(rejection_count, 0) + 1,
 			                   last_rejected_at = datetime('now')
-			WHERE user_id = ?1`, driverUserID)
+			WHERE user_id = ?1 AND `+verificationPendingSQL, driverUserID)
 		if err != nil && isMissingColumnErr(err) {
-			// Database not migrated yet: fall back to the original behaviour.
-			_, err = r.db.ExecContext(ctx, `
+			// Database not migrated yet (065): fall back to the original behaviour. The failed
+			// statement did not change anything, so the transaction is still usable.
+			res, err = tx.ExecContext(ctx, `
 				UPDATE drivers SET verification_status = 'rejected', license_photo_file_id = NULL, vehicle_doc_file_id = NULL,
 				                   application_step = 'license_photo', application_admin_sent = 0
-				WHERE user_id = ?1`, driverUserID)
+				WHERE user_id = ?1 AND `+verificationPendingSQL, driverUserID)
 		}
+	} else {
+		res, err = tx.ExecContext(ctx, `UPDATE drivers SET verification_status = 'approved' WHERE user_id = ?1 AND `+verificationPendingSQL, driverUserID)
+	}
+	if err != nil {
 		return err
 	}
-	if _, err := r.db.ExecContext(ctx, `UPDATE drivers SET verification_status = ?1 WHERE user_id = ?2`, status, driverUserID); err != nil {
+	n, err := res.RowsAffected()
+	if err != nil {
 		return err
+	}
+	if n == 0 {
+		return ErrVerificationNotPending
 	}
 	if status == "approved" {
 		// Promote to role='driver' on approval (the driver-bot /start no longer
 		// clobbers role). RequireDriverAuth resolves the driver role from
 		// users.role, so an approved driver still marked 'rider' would be refused
 		// every driver route.
-		if _, err := r.db.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
+}
+
+// GetDriverVerificationStatus returns the driver's current verification_status (” when NULL).
+// Returns sql.ErrNoRows when the driver does not exist.
+func (r *adminDriverRepo) GetDriverVerificationStatus(ctx context.Context, driverUserID int64) (string, error) {
+	var st string
+	err := r.db.QueryRowContext(ctx, `SELECT COALESCE(verification_status, '') FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&st)
+	return st, err
 }
 
 // GetDriverTelegramID returns the Telegram user id for the driver (users.telegram_id).

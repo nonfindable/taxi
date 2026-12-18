@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"regexp"
 	"strconv"
@@ -24,7 +25,20 @@ const (
 	broadcastMaxPollDelay = 60 * time.Second
 	// How often elapsed per-chat cooldowns are swept out of the map.
 	broadcastCooldownEvictEvery = 5 * time.Minute
+	// A delivery that fails transiently this many times is given up (recorded as done) so it cannot
+	// be retried forever.
+	broadcastMaxAttempts = 5
+	// First retry delay after a transient failure; doubles per attempt.
+	broadcastRetryBaseDelay = 30 * time.Second
+	// Plain text messages may be up to 4096 characters; media captions up to 1024.
+	broadcastTextMaxRunes    = 4000
+	broadcastCaptionMaxRunes = 1000
 )
+
+type broadcastKey struct {
+	broadcastID string
+	chatID      int64
+}
 
 // RunBroadcastFanoutWorker delivers published broadcasts to all rider Telegram users (users.role='rider'),
 // idempotent via broadcast_telegram_deliveries.
@@ -45,6 +59,9 @@ func RunBroadcastFanoutWorker(ctx context.Context, db *sql.DB, riderBot *tgbotap
 	// one send per tick, and when there is nothing to send back off the polling
 	// interval so an idle system is nearly silent.
 	var queue []broadcastCandidate
+	// Sent successfully but the delivered row could not be written yet. They are excluded from sending
+	// (a re-send would duplicate the message) and the write is retried every tick until it succeeds.
+	unmarked := make(map[broadcastKey]struct{})
 	var nextPoll time.Time
 	pollDelay := broadcastMinPollDelay
 	lastEvict := time.Now()
@@ -67,6 +84,20 @@ func RunBroadcastFanoutWorker(ctx context.Context, db *sql.DB, riderBot *tgbotap
 					}
 				}
 				lastEvict = now
+			}
+
+			if len(unmarked) > 0 {
+				for k := range unmarked {
+					if err := markBroadcastDelivered(ctx, db, k.broadcastID, k.chatID); err != nil {
+						log.Printf("broadcast fanout: mark delivered retry broadcast_id=%s chat_id=%d: %v", k.broadcastID, k.chatID, err)
+						continue
+					}
+					delete(unmarked, k)
+				}
+				if len(unmarked) > 0 {
+					// The DB is failing; do not send more messages we may be unable to record.
+					continue
+				}
 			}
 
 			if len(queue) == 0 {
@@ -136,16 +167,29 @@ func RunBroadcastFanoutWorker(ctx context.Context, db *sql.DB, riderBot *tgbotap
 					log.Printf("broadcast fanout: skip unreachable chat_id=%d broadcast_id=%s: %v", chosen.ChatID, chosen.BroadcastID, err)
 					continue
 				}
-				// Transient errors: backoff this chat briefly and retry later.
+				// Transient error: count the attempt and schedule the retry in the DB, so the candidate
+				// query skips this row until then and other deliveries keep flowing. After
+				// broadcastMaxAttempts the delivery is given up.
 				perChatNext[chosen.ChatID] = time.Now().Add(10 * time.Second)
-				log.Printf("broadcast fanout: send broadcast_id=%s chat_id=%d: %v", chosen.BroadcastID, chosen.ChatID, err)
+				attempts, aerr := recordBroadcastAttemptFailure(ctx, db, chosen.BroadcastID, chosen.ChatID, err)
+				if aerr != nil {
+					log.Printf("broadcast fanout: record attempt broadcast_id=%s chat_id=%d: %v", chosen.BroadcastID, chosen.ChatID, aerr)
+				}
+				if attempts >= broadcastMaxAttempts {
+					markBroadcastDeliverySkipped(ctx, db, chosen.BroadcastID, chosen.ChatID)
+					log.Printf("broadcast fanout: giving up after %d attempts broadcast_id=%s chat_id=%d: %v", attempts, chosen.BroadcastID, chosen.ChatID, err)
+					continue
+				}
+				log.Printf("broadcast fanout: send broadcast_id=%s chat_id=%d attempt=%d: %v", chosen.BroadcastID, chosen.ChatID, attempts, err)
 				continue
 			}
 
-			// Mark delivered (idempotent primary key).
-			_, _ = db.ExecContext(ctx, `
-				INSERT OR IGNORE INTO broadcast_telegram_deliveries (broadcast_id, chat_id, delivered_at)
-				VALUES (?1, ?2, datetime('now'))`, chosen.BroadcastID, chosen.ChatID)
+			// Mark delivered (idempotent primary key). If this write fails the message was still sent:
+			// remember it so it is never re-sent, and retry the write on the next ticks.
+			if err := markBroadcastDelivered(ctx, db, chosen.BroadcastID, chosen.ChatID); err != nil {
+				log.Printf("broadcast fanout: mark delivered broadcast_id=%s chat_id=%d (will retry): %v", chosen.BroadcastID, chosen.ChatID, err)
+				unmarked[broadcastKey{chosen.BroadcastID, chosen.ChatID}] = struct{}{}
+			}
 		}
 	}
 }
@@ -174,6 +218,8 @@ func pickBroadcastCandidates(ctx context.Context, db *sql.DB, limit int) ([]broa
 			       AND COALESCE(u.telegram_bot_blocked, 0) = 0
 			LEFT JOIN broadcast_telegram_deliveries d
 			       ON d.broadcast_id = b.id AND d.chat_id = u.telegram_id
+			LEFT JOIN broadcast_telegram_attempts a
+			       ON a.broadcast_id = b.id AND a.chat_id = u.telegram_id
 			WHERE b.status = 'published'
 			  AND (
 			    COALESCE(TRIM(b.body), '') != ''
@@ -181,6 +227,8 @@ func pickBroadcastCandidates(ctx context.Context, db *sql.DB, limit int) ([]broa
 			  )
 			  AND COALESCE(b.audience, 'all_riders') = 'all_riders'
 			  AND d.broadcast_id IS NULL
+			  -- Rows in retry cooldown are skipped so they cannot pin the newest-first batch.
+			  AND (a.broadcast_id IS NULL OR datetime(a.next_attempt_at) <= datetime('now'))
 			  -- Only deliver posts published at/after the rider joined. Without this
 			  -- a brand-new rider is fan-outed the entire historical backlog on
 			  -- their first poll (200 old posts = 200 messages in ~25s). Users with
@@ -230,9 +278,8 @@ func sendBroadcastCandidate(bot *tgbotapi.BotAPI, c broadcastCandidate) error {
 		return nil
 	}
 
-	// Telegram caption limit is ~1024; keep it safe.
-	const captionMaxRunes = 900
-	caption := truncateRunes(body, captionMaxRunes)
+	// Telegram caption limit is 1024 (media only); plain text messages allow 4096.
+	caption := truncateRunes(body, broadcastCaptionMaxRunes)
 
 	mt := strings.ToLower(strings.TrimSpace(c.MediaType.String))
 	if hasMedia && mt == "image" {
@@ -251,15 +298,57 @@ func sendBroadcastCandidate(bot *tgbotapi.BotAPI, c broadcastCandidate) error {
 		_, err := bot.Send(msg)
 		return err
 	}
-	text := caption
+	text := body
 	if c.Title.Valid && strings.TrimSpace(c.Title.String) != "" {
-		text = strings.TrimSpace(c.Title.String) + "\n\n" + caption
+		text = strings.TrimSpace(c.Title.String) + "\n\n" + body
 	}
+	text = truncateRunes(text, broadcastTextMaxRunes)
 	_, err := bot.Send(tgbotapi.NewMessage(c.ChatID, text))
 	return err
 }
 
 var retryAfterRe = regexp.MustCompile(`(?i)\bretry after (\d+)\b`)
+
+// markBroadcastDelivered records a successful send (idempotent on the primary key).
+func markBroadcastDelivered(ctx context.Context, db *sql.DB, broadcastID string, chatID int64) error {
+	_, err := db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO broadcast_telegram_deliveries (broadcast_id, chat_id, delivered_at)
+		VALUES (?1, ?2, datetime('now'))`, broadcastID, chatID)
+	return err
+}
+
+// recordBroadcastAttemptFailure increments the attempt counter for one delivery, stores the error and
+// schedules the next attempt with exponential backoff. Returns the attempt count after this failure.
+func recordBroadcastAttemptFailure(ctx context.Context, db *sql.DB, broadcastID string, chatID int64, sendErr error) (int, error) {
+	if db == nil {
+		return 0, sql.ErrConnDone
+	}
+	var prev int
+	err := db.QueryRowContext(ctx, `SELECT attempts FROM broadcast_telegram_attempts WHERE broadcast_id = ?1 AND chat_id = ?2`,
+		broadcastID, chatID).Scan(&prev)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	attempts := prev + 1
+	delay := broadcastRetryBaseDelay << uint(attempts-1)
+	if delay > time.Hour {
+		delay = time.Hour
+	}
+	msg := truncateRunes(sendErr.Error(), 500)
+	modifier := fmt.Sprintf("+%d seconds", int(delay.Seconds()))
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO broadcast_telegram_attempts (broadcast_id, chat_id, attempts, last_error, next_attempt_at, updated_at)
+		VALUES (?1, ?2, ?3, ?4, datetime('now', ?5), datetime('now'))
+		ON CONFLICT(broadcast_id, chat_id) DO UPDATE SET
+			attempts = excluded.attempts,
+			last_error = excluded.last_error,
+			next_attempt_at = excluded.next_attempt_at,
+			updated_at = excluded.updated_at`,
+		broadcastID, chatID, attempts, msg, modifier); err != nil {
+		return attempts, err
+	}
+	return attempts, nil
+}
 
 func markBroadcastDeliverySkipped(ctx context.Context, db *sql.DB, broadcastID string, chatID int64) {
 	if db == nil || strings.TrimSpace(broadcastID) == "" || chatID == 0 {

@@ -54,10 +54,11 @@ func (s *FareService) GetFareSettings(ctx context.Context) (*models.FareSettings
 		return &cp, nil
 	}
 	if err == sql.ErrNoRows && s.cfg != nil {
-		pc := s.cfg.CommissionPercent
-		if pc <= 0 {
-			pc = 5
-		}
+		// COMMISSION_PERCENT already defaults to 5 when the env var is unset or
+		// unparsable (config.getEnvInt), so an explicit 0 here is a deliberate
+		// "commission off" and must be honoured, matching FinishTrip and the
+		// admin-editable fare_settings row. Only out-of-range values are clamped.
+		pc := clampCommissionPercent(s.cfg.CommissionPercent)
 		defaults := &models.FareSettings{
 			ID:                1,
 			BaseFare:          int64(s.cfg.StartingFee),
@@ -71,6 +72,18 @@ func (s *FareService) GetFareSettings(ctx context.Context) (*models.FareSettings
 		return &cp, nil
 	}
 	return nil, err
+}
+
+// clampCommissionPercent bounds a commission percentage to 0..100. 0 means
+// commission is off.
+func clampCommissionPercent(pc int) int {
+	if pc < 0 {
+		return 0
+	}
+	if pc > 100 {
+		return 100
+	}
+	return pc
 }
 
 func (s *FareService) storeCache(v *models.FareSettings) {

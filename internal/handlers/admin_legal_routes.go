@@ -99,6 +99,13 @@ type adminLegalHTTP struct {
 	db *sql.DB
 }
 
+// adminLegalInternalError logs the underlying (database) error server-side and returns a generic
+// message: raw SQL errors leak schema details to the client.
+func adminLegalInternalError(c *gin.Context, msg string, err error) {
+	log.Printf("admin_legal: %s %s: %v", c.Request.Method, c.FullPath(), err)
+	c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": msg})
+}
+
 func legalAcceptanceJSON(userID int64, documentType string, version int, acceptedAt string, matchesActive bool, role, userName, clientIP, userAgent string) gin.H {
 	ip := strings.TrimSpace(clientIP)
 	ua := strings.TrimSpace(userAgent)
@@ -214,7 +221,7 @@ func (h *adminLegalHTTP) monitoring(c *gin.Context) {
 	ctx := c.Request.Context()
 	docList, counts, err := h.buildLegalMonitoringData(ctx)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "legal tables or query failed", "detail": err.Error()})
+		adminLegalInternalError(c, "legal tables or query failed", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -232,7 +239,7 @@ func (h *adminLegalHTTP) legalStats(c *gin.Context) {
 	ctx := c.Request.Context()
 	docList, counts, err := h.buildLegalMonitoringData(ctx)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "legal tables or query failed", "detail": err.Error()})
+		adminLegalInternalError(c, "legal tables or query failed", err)
 		return
 	}
 	n := len(docList)
@@ -265,7 +272,7 @@ func (h *adminLegalHTTP) issues(c *gin.Context) {
 	ctx := c.Request.Context()
 	list, err := h.computeNonCompliant(ctx, "all")
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "issues": list, "count": len(list)})
@@ -358,7 +365,7 @@ func (h *adminLegalHTTP) missingLegal(c *gin.Context) {
 
 	list, err := h.computeNonCompliant(ctx, at)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 
@@ -378,7 +385,7 @@ func (h *adminLegalHTTP) documents(c *gin.Context) {
 		FROM legal_documents
 		ORDER BY document_type, version DESC`)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -388,7 +395,7 @@ func (h *adminLegalHTTP) documents(c *gin.Context) {
 		var ver, active int
 		var body string
 		if err := rows.Scan(&dt, &ver, &active, &body); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+			adminLegalInternalError(c, "legal query failed", err)
 			return
 		}
 		lab := versionLabel(ver)
@@ -404,7 +411,7 @@ func (h *adminLegalHTTP) documents(c *gin.Context) {
 		})
 	}
 	if err := rows.Err(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "documents": out})
@@ -461,7 +468,7 @@ func (h *adminLegalHTTP) allAcceptances(c *gin.Context) {
 	}
 	rows, err := h.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -471,13 +478,13 @@ func (h *adminLegalHTTP) allAcceptances(c *gin.Context) {
 		var dt, at, role, name, cip, uag string
 		var ver, match int
 		if err := rows.Scan(&uid, &dt, &ver, &at, &match, &role, &name, &cip, &uag); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+			adminLegalInternalError(c, "legal query failed", err)
 			return
 		}
 		list = append(list, legalAcceptanceJSON(uid, dt, ver, at, match != 0, role, name, cip, uag))
 	}
 	if err := rows.Err(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	resp := gin.H{"ok": true, "acceptances": list, "records": list, "count": len(list), "limit": limit, "offset": offset}
@@ -508,7 +515,7 @@ func (h *adminLegalHTTP) userAcceptances(c *gin.Context) {
 		WHERE la.user_id = ?1
 		ORDER BY la.accepted_at DESC`, uid)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	defer rows.Close()
@@ -517,13 +524,13 @@ func (h *adminLegalHTTP) userAcceptances(c *gin.Context) {
 		var dt, at, cip, uag string
 		var ver, matchActive int
 		if err := rows.Scan(&dt, &ver, &at, &matchActive, &cip, &uag); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+			adminLegalInternalError(c, "legal query failed", err)
 			return
 		}
 		out = append(out, legalAcceptanceJSON(uid, dt, ver, at, matchActive != 0, role, name, cip, uag))
 	}
 	if err := rows.Err(); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": err.Error()})
+		adminLegalInternalError(c, "legal query failed", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

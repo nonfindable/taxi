@@ -21,7 +21,7 @@ import (
 // DriverLocationAccuracyMaxMeters caps quality for trip polyline AddPoint + live WS updates.
 // Dispatch / online (last_seen_at, last_live_location_at, grid_id) still updates when accuracy is worse,
 // so native apps are not excluded from matching just because the device reported e.g. 65m accuracy.
-const DriverLocationAccuracyMaxMeters = 50
+const DriverLocationAccuracyMaxMeters = services.TripPointAccuracyMaxMeters
 
 // IgnoreReasonAccuracy returns the ignore reason when accuracy is too low, or empty string when acceptable.
 func IgnoreReasonAccuracy(accuracy float64) string {
@@ -144,41 +144,40 @@ func DriverLocation(db *sql.DB, tripSvc *services.TripService, matchSvc *service
 				tripID = activeTrip
 			}
 			if tripID != "" {
-				if accReason := IgnoreReasonAccuracy(req.Accuracy); accReason != "" {
-					logger.DriverLocation(tripID, driverID, "ignored", accReason+" (trip point only)")
-					ignoredReason = accReason
-				} else {
-					accepted, reason, addErr := tripSvc.AddPoint(ctx, tripID, driverID, req.Lat, req.Lng, time.Now())
-					if addErr != nil {
-						c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add point"})
-						return
-					}
-					if !accepted && reason != "" {
-						ignoredReason = reason
-					}
-					if accepted {
-						logger.DriverLocation(tripID, driverID, "accepted", "")
-						// Only broadcast if trip is still STARTED; include live distance_km and fare for frontend
-						var status string
-						var distanceM int64
-						_ = db.QueryRowContext(ctx, `SELECT status, distance_m FROM trips WHERE id = ?1`, tripID).Scan(&status, &distanceM)
-						if hub != nil && status == domain.TripStatusStarted {
-							payload := map[string]interface{}{"lat": req.Lat, "lng": req.Lng}
-							distanceKm := float64(distanceM) / 1000
-							payload["distance_km"] = distanceKm
-							if fareSvc != nil {
-								if fare, err := fareSvc.CalculateFare(ctx, distanceKm); err == nil {
-									payload["fare"] = fare
-								}
-							} else if cfg != nil {
-								payload["fare"] = utils.CalculateFareRounded(float64(cfg.StartingFee), float64(cfg.PricePerKm), distanceKm)
+				// The service applies the accuracy filter (same 50 m limit) and, even
+				// for an inaccurate fix, records that the app source is live so the
+				// driver's Telegram live-location points for the same trip stop
+				// adding distance (one source per trip; no double counting).
+				accepted, reason, addErr := tripSvc.AddPointFromSource(ctx, tripID, driverID, req.Lat, req.Lng, time.Now(), services.TripPointSourceApp, req.Accuracy)
+				if addErr != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add point"})
+					return
+				}
+				if !accepted && reason != "" {
+					ignoredReason = reason
+				}
+				if accepted {
+					logger.DriverLocation(tripID, driverID, "accepted", "")
+					// Only broadcast if trip is still STARTED; include live distance_km and fare for frontend
+					var status string
+					var distanceM int64
+					_ = db.QueryRowContext(ctx, `SELECT status, distance_m FROM trips WHERE id = ?1`, tripID).Scan(&status, &distanceM)
+					if hub != nil && status == domain.TripStatusStarted {
+						payload := map[string]interface{}{"lat": req.Lat, "lng": req.Lng}
+						distanceKm := float64(distanceM) / 1000
+						payload["distance_km"] = distanceKm
+						if fareSvc != nil {
+							if fare, err := fareSvc.CalculateFare(ctx, distanceKm); err == nil {
+								payload["fare"] = fare
 							}
-							hub.BroadcastToTrip(tripID, ws.Event{
-								Type:       "driver_location_update",
-								TripStatus: domain.TripStatusStarted,
-								Payload:    payload,
-							})
+						} else if cfg != nil {
+							payload["fare"] = utils.CalculateFareRounded(float64(cfg.StartingFee), float64(cfg.PricePerKm), distanceKm)
 						}
+						hub.BroadcastToTrip(tripID, ws.Event{
+							Type:       "driver_location_update",
+							TripStatus: domain.TripStatusStarted,
+							Payload:    payload,
+						})
 					}
 				}
 			}

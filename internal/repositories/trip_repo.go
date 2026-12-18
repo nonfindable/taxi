@@ -145,8 +145,9 @@ func (r *TripRepo) RequeueParentRideRequest(ctx context.Context, tripID string, 
 	if ttlSeconds <= 0 {
 		ttlSeconds = 120
 	}
+	var cancellingDriverID int64
 	if err := r.db.QueryRowContext(ctx,
-		`SELECT request_id FROM trips WHERE id = ?1`, tripID).Scan(&requestID); err != nil || requestID == "" {
+		`SELECT request_id, driver_user_id FROM trips WHERE id = ?1`, tripID).Scan(&requestID, &cancellingDriverID); err != nil || requestID == "" {
 		return "", false
 	}
 	res, err := r.db.ExecContext(ctx, `
@@ -169,20 +170,33 @@ func (r *TripRepo) RequeueParentRideRequest(ctx context.Context, tripID string, 
 	// request_notifications row, and dispatch skips any driver that already has
 	// one — so without this the requeued ride would be re-offered to nobody. A
 	// fresh dispatch pass then re-notifies the eligible drivers from scratch.
-	_, _ = r.db.ExecContext(ctx, `DELETE FROM request_notifications WHERE request_id = ?1`, requestID)
+	//
+	// The exception is the driver who just cancelled: their row is kept and
+	// marked REJECTED, so dispatch does not offer the ride straight back to them
+	// and AssignmentService.TryAssign refuses a re-accept (it requires a SENT or
+	// TIMEOUT offer) — a driver who walked away from this rider must not be able
+	// to grab the same ride again from a stale button.
+	_, _ = r.db.ExecContext(ctx, `DELETE FROM request_notifications WHERE request_id = ?1 AND driver_user_id != ?2`, requestID, cancellingDriverID)
+	_, _ = r.db.ExecContext(ctx, `UPDATE request_notifications SET status = ?1 WHERE request_id = ?2 AND driver_user_id = ?3`,
+		domain.NotificationStatusRejected, requestID, cancellingDriverID)
 	return requestID, true
 }
 
 // CancelByRider sets status = CANCELLED_BY_RIDER, cancelled_at, cancelled_by = "rider", optional cancel_reason.
+// Only applies to WAITING/ARRIVED trips.
 func (r *TripRepo) CancelByRider(ctx context.Context, tripID string, riderUserID int64, cancelReason *string) (rowsAffected int64, driverUserID int64, err error) {
 	var reason interface{}
 	if cancelReason != nil {
 		reason = *cancelReason
 	}
+	// Only WAITING/ARRIVED are cancellable by the rider — never STARTED. A ride
+	// that is under way must be finished by the driver so fare and commission are
+	// settled; cancelling it here would skip both (defense-in-depth for the
+	// domain state machine, which also forbids STARTED -> CANCELLED_BY_RIDER).
 	res, err := r.db.ExecContext(ctx, `
 		UPDATE trips SET status = ?1, cancelled_at = datetime('now'), cancelled_by = ?2, cancel_reason = ?3
-		WHERE id = ?4 AND rider_user_id = ?5 AND status IN (?6, ?7, ?8)`,
-		domain.TripStatusCancelledByRider, "rider", reason, tripID, riderUserID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted)
+		WHERE id = ?4 AND rider_user_id = ?5 AND status IN (?6, ?7)`,
+		domain.TripStatusCancelledByRider, "rider", reason, tripID, riderUserID, domain.TripStatusWaiting, domain.TripStatusArrived)
 	if err != nil {
 		return 0, 0, err
 	}

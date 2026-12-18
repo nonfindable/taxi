@@ -52,6 +52,14 @@ func GrantPromo(ctx context.Context, db *sql.DB, driverID int64, amount int64, r
 
 // GrantCashTopUp records admin (or future gateway) cash top-up: increases cash_balance only + ledger + payments row.
 func GrantCashTopUp(ctx context.Context, db *sql.DB, pay PaymentTXInserter, driverID int64, amount int64, note string) error {
+	return GrantCashTopUpWithRef(ctx, db, pay, driverID, amount, note, "", "")
+}
+
+// GrantCashTopUpWithRef is GrantCashTopUp with an optional ledger reference (type + id). When both are
+// non-empty, the UNIQUE index idx_driver_ledger_driver_ref_type_id (migration 042) makes the top-up
+// idempotent: a replay fails the ledger insert with a unique-constraint error and the whole transaction
+// (including the balance increase) is rolled back.
+func GrantCashTopUpWithRef(ctx context.Context, db *sql.DB, pay PaymentTXInserter, driverID int64, amount int64, note, refType, refID string) error {
 	if amount <= 0 {
 		return fmt.Errorf("amount must be positive")
 	}
@@ -75,6 +83,10 @@ func GrantCashTopUp(ctx context.Context, db *sql.DB, pay PaymentTXInserter, driv
 		EntryType: models.LedgerEntryCashTopUp,
 		Amount:    amount,
 		Note:      &noteCopy,
+	}
+	if refType != "" && refID != "" {
+		e.ReferenceType = &refType
+		e.ReferenceID = &refID
 	}
 	ledger := repositories.NewDriverLedgerRepository(db)
 	if err := ledger.InsertTx(ctx, tx, e); err != nil {

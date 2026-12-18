@@ -3,16 +3,19 @@ package handlers
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
-	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"log"
+	"math/big"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"taxi-mvp/internal/auth"
 	"taxi-mvp/internal/services"
 )
 
@@ -143,13 +146,64 @@ func isApprovedDriver(l *driverLookup) bool {
 	return strings.EqualFold(strings.TrimSpace(l.VerificationStatus.String), "approved")
 }
 
-func generateOTP6() (string, error) {
-	var n uint32
-	if err := binary.Read(rand.Reader, binary.BigEndian, &n); err != nil {
+// driverOTPStoredPrefix marks a hashed driver_login_codes.code value:
+// "s1$<hex salt>$<hex sha256(salt + ':' + code)>". Same construction as the
+// rider flow (services.hashCode). Rows written before hashing hold the bare
+// 6-digit code; they never parse as hashed and are treated as invalid, which is
+// harmless because codes expire after 3 minutes.
+const driverOTPStoredPrefix = "s1$"
+
+// hashDriverOTP returns the stored (salted, hashed) form of a driver OTP.
+func hashDriverOTP(code string) (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
-	v := int(n % 1000000)
-	return fmt.Sprintf("%06d", v), nil
+	salt := hex.EncodeToString(buf)
+	return driverOTPStoredPrefix + salt + "$" + driverOTPDigest(salt, code), nil
+}
+
+func driverOTPDigest(salt, code string) string {
+	h := sha256.New()
+	h.Write([]byte(salt))
+	h.Write([]byte{':'})
+	h.Write([]byte(code))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// driverOTPMatches reports whether codeIn matches the stored value, in constant
+// time over the digest. Legacy plaintext rows never match.
+func driverOTPMatches(stored, codeIn string) bool {
+	rest, ok := strings.CutPrefix(stored, driverOTPStoredPrefix)
+	if !ok {
+		return false
+	}
+	salt, digest, ok := strings.Cut(rest, "$")
+	if !ok || salt == "" || digest == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(digest), []byte(driverOTPDigest(salt, codeIn))) == 1
+}
+
+func generateOTP6() (string, error) {
+	// rand.Int is uniform; a modulo of a random uint32 slightly favours low codes.
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+// allowDriverLogin applies one login rate limiter; on refusal it writes 429
+// RATE_LIMITED with Retry-After and returns false.
+func allowDriverLogin(c *gin.Context, l *auth.RateLimiter, key string) bool {
+	ok, retry := l.Allow(key)
+	if ok {
+		return true
+	}
+	auth.SetRetryAfter(c, retry)
+	writeAPIError(c, http.StatusTooManyRequests, errDriverAuthRateLimited, "rate limited")
+	return false
 }
 
 // telegramSender is implemented by *tgbotapi.BotAPI; narrowed for tests.
@@ -168,6 +222,11 @@ func DriverAuthRequestCode(db *sql.DB, driverBot telegramSender) gin.HandlerFunc
 		digits := normalizePhoneDigits(body.Phone)
 		if !isUzbekMobileDigits(digits) {
 			writeAPIError(c, http.StatusBadRequest, errDriverAuthInvalidPhone, "invalid phone")
+			return
+		}
+		// Per-IP budget before any lookup, so the distinct not-registered /
+		// not-approved codes cannot be used to enumerate phones at scale.
+		if !allowDriverLogin(c, auth.LoginRequestCodeIPLimiter, c.ClientIP()) {
 			return
 		}
 		ctx := c.Request.Context()
@@ -250,18 +309,36 @@ func DriverAuthRequestCode(db *sql.DB, driverBot telegramSender) gin.HandlerFunc
 			return
 		}
 
-		_, _ = db.ExecContext(ctx, `UPDATE driver_login_codes SET used = 1 WHERE user_id = ? AND used = 0`, userID)
+		// Only a salted hash is stored; the plaintext travels solely via Telegram.
+		storedCode, err := hashDriverOTP(code)
+		if err != nil {
+			writeAPIError(c, http.StatusInternalServerError, errDriverAuthInternal, "otp generation failed")
+			return
+		}
 
+		// The cooldown and hourly cap are re-checked inside the INSERT so parallel
+		// requests cannot all pass the reads above and each mint a code.
 		res, err := db.ExecContext(ctx, `
 			INSERT INTO driver_login_codes (user_id, code, expires_at)
-			VALUES (?, ?, datetime('now', '+3 minutes'))`,
-			userID, code)
+			SELECT ?1, ?2, datetime('now', '+3 minutes')
+			WHERE NOT EXISTS (
+					SELECT 1 FROM driver_login_codes
+					WHERE user_id = ?1 AND created_at > datetime('now', '-30 seconds'))
+			  AND (SELECT COUNT(*) FROM driver_login_codes
+					WHERE user_id = ?1 AND created_at > datetime('now', '-1 hour')) < ?3`,
+			userID, storedCode, driverAuthMaxCodesPerHour)
 		if err != nil {
 			log.Printf("driver_auth: request-code storage error: %v", err)
 			writeAPIError(c, http.StatusInternalServerError, errDriverAuthInternal, "storage failed")
 			return
 		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			writeAPIError(c, http.StatusTooManyRequests, errDriverAuthRateLimited, "rate limited")
+			return
+		}
 		id, _ := res.LastInsertId()
+		// Retire older live codes only after the new one is stored.
+		_, _ = db.ExecContext(ctx, `UPDATE driver_login_codes SET used = 1 WHERE user_id = ? AND used = 0 AND id <> ?`, userID, id)
 
 		msg := tgbotapi.NewMessage(telegramID, fmt.Sprintf("Your YettiQanot login code: %s (expires in 3 minutes)", code))
 		if _, err := driverBot.Send(msg); err != nil {
@@ -289,16 +366,18 @@ func DriverAuthVerifyCode(db *sql.DB, tokens *services.DriverAuthTokenService) g
 			writeAPIError(c, http.StatusBadRequest, errDriverAuthInvalidCode, "invalid code")
 			return
 		}
+		if !allowDriverLogin(c, auth.LoginVerifyIPLimiter, c.ClientIP()) ||
+			!allowDriverLogin(c, auth.LoginVerifyPhoneLimiter, "phone:"+digits) {
+			return
+		}
 		ctx := c.Request.Context()
 		lookup, err := lookupDriverByPhoneDigits(ctx, db, digits)
 		if err == sql.ErrNoRows || !isApprovedDriver(lookup) {
-			code := errDriverAuthNotRegistered
-			msg := "driver not registered"
-			if lookup != nil && lookup.HasDriverRow {
-				code = errDriverAuthNotApproved
-				msg = "driver registration pending approval"
-			}
-			writeAPIError(c, http.StatusForbidden, code, msg)
+			// Same response as a wrong code: verify-code must not become a
+			// registration-status oracle. request-code keeps the distinct
+			// DRIVER_NOT_REGISTERED / DRIVER_NOT_APPROVED codes the app routes on,
+			// and a phone that cannot request a code can never reach a valid one.
+			writeAPIError(c, http.StatusBadRequest, errDriverAuthInvalidCode, "invalid code")
 			return
 		}
 		if err != nil {
@@ -327,7 +406,7 @@ func DriverAuthVerifyCode(db *sql.DB, tokens *services.DriverAuthTokenService) g
 			return
 		}
 
-		if subtle.ConstantTimeCompare([]byte(stored), []byte(codeIn)) != 1 {
+		if !driverOTPMatches(stored, codeIn) {
 			// Increment and consume in one statement. Reading the counter and
 			// writing back an absolute value lets N concurrent guesses all read
 			// the same value and all write the same +1, so the lockout never
@@ -353,8 +432,8 @@ func DriverAuthVerifyCode(db *sql.DB, tokens *services.DriverAuthTokenService) g
 		consumeRes, err := db.ExecContext(ctx, `
 			UPDATE driver_login_codes
 			SET used = 1
-			WHERE id = ? AND used = 0 AND code = ? AND COALESCE(failed_attempts, 0) < ?`,
-			rowID, codeIn, driverAuthMaxFailedAttempts)
+			WHERE id = ? AND used = 0 AND code = ? AND COALESCE(failed_attempts, 0) < ? AND expires_at > datetime('now')`,
+			rowID, stored, driverAuthMaxFailedAttempts)
 		if err != nil {
 			writeAPIError(c, http.StatusInternalServerError, errDriverAuthInternal, "update failed")
 			return

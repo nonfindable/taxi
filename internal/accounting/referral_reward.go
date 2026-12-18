@@ -30,6 +30,9 @@ const (
 	ReferralRewardReasonInviterNotDriver    = "inviter_not_driver"
 	ReferralRewardReasonSelfReferral        = "self_referral"
 	ReferralRewardReasonDBError             = "db_error"
+	// ReferralRewardReasonTripNotQualifying: the finishing trip is below the milestone minimum
+	// (MilestoneTripMinDistanceM / MilestoneTripMinFareSoM) and does not count toward the reward.
+	ReferralRewardReasonTripNotQualifying = "trip_not_qualifying"
 )
 
 // ReferralRewardResult is returned by TryGrantReferralReward (Telegram only if Granted && InviterTelegramID set).
@@ -115,7 +118,7 @@ func RecordDriverReferral(ctx context.Context, db *sql.DB, referredUserID int64,
 }
 
 // grantReferralRewardInTx pays the inviter when referredDriverUserID (the driver who finished the trip) has
-// exactly 3 FINISHED trips. Counts always use referredDriverUserID, never inviterID.
+// exactly 3 qualifying FINISHED trips (see MilestoneTripMinDistanceM / MilestoneTripMinFareSoM). Counts always use referredDriverUserID, never inviterID.
 // Idempotency: INSERT OR IGNORE into driver_ledger (unique driver_id, reference_type, reference_id), then balance + flag.
 func grantReferralRewardInTx(ctx context.Context, tx *sql.Tx, db *sql.DB, referredDriverUserID int64, tripID string) (ReferralRewardResult, error) {
 	var out ReferralRewardResult
@@ -146,13 +149,20 @@ func grantReferralRewardInTx(ctx context.Context, tx *sql.Tx, db *sql.DB, referr
 		return out, fmt.Errorf("trip driver_user_id mismatch for referral")
 	}
 
-	finishedTripCount, err := FinishedTripCountAfterCompletingTrip(ctx, tx, referredDriverUserID, tripID)
+	// Only trips meeting the milestone minimum count toward the referral reward,
+	// and the reward is only paid on such a trip.
+	finishedTripCount, qualifies, err := QualifyingTripCountAfterCompletingTrip(ctx, tx, referredDriverUserID, tripID)
 	if err != nil {
 		log.Printf("REFERRAL_CHECK referral_user_id=%d trip_id=%s computed_count=- err=%v", referredDriverUserID, tripID, err)
 		out.Reason = ReferralRewardReasonDBError
 		return out, err
 	}
 	log.Printf("REFERRAL_CHECK referral_user_id=%d trip_id=%s computed_count=%d need_exactly=%d", referredDriverUserID, tripID, finishedTripCount, ReferralRewardTripN)
+	if !qualifies {
+		out.Reason = ReferralRewardReasonTripNotQualifying
+		log.Printf("REFERRAL_SKIP referral_user_id=%d trip_id=%s computed_count=%d reason=trip_below_minimum", referredDriverUserID, tripID, finishedTripCount)
+		return out, nil
+	}
 
 	if finishedTripCount < ReferralRewardTripN {
 		out.Reason = ReferralRewardReasonNotEnoughTrips

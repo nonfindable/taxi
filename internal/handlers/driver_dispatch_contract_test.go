@@ -41,7 +41,10 @@ func setupDispatchContractDB(t *testing.T) *sql.DB {
 		last_lat REAL,
 		last_lng REAL,
 		last_seen_at TEXT,
-		verification_status TEXT
+		verification_status TEXT,
+		is_active INTEGER NOT NULL DEFAULT 0,
+		manual_offline INTEGER NOT NULL DEFAULT 0,
+		balance INTEGER NOT NULL DEFAULT 0
 	);`)
 	exec(`CREATE TABLE ride_requests (
 		id TEXT PRIMARY KEY,
@@ -97,11 +100,11 @@ func seedDriverLegalOK(t *testing.T, db *sql.DB, userID int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// TryAssign now requires an approved driver, so seed one.
+	// TryAssign requires an approved, online driver with a positive balance, so seed one.
 	if _, err := db.Exec(`INSERT OR IGNORE INTO drivers (user_id, verification_status) VALUES (?1, 'approved')`, userID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE drivers SET verification_status = 'approved' WHERE user_id = ?1`, userID); err != nil {
+	if _, err := db.Exec(`UPDATE drivers SET verification_status = 'approved', is_active = 1, manual_offline = 0, balance = 10000 WHERE user_id = ?1`, userID); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -314,6 +317,40 @@ func TestDriverAcceptRequest_JSONContract(t *testing.T) {
 		}
 		if _, err := uuid.Parse(tid); err != nil {
 			t.Fatalf("trip_id not uuid: %q", tid)
+		}
+	})
+
+	// A driver who was never offered the request (no request_notifications row)
+	// cannot take it by posting its id; the refusal uses the existing
+	// request-unavailable 409 contract.
+	t.Run("conflict_not_offered", func(t *testing.T) {
+		db := setupDispatchContractDB(t)
+		defer db.Close()
+		seedDriverLegalOK(t, db, 1)
+		_, _ = db.Exec(`INSERT INTO users (id, telegram_id) VALUES (1, 100)`)
+		_, _ = db.Exec(`INSERT INTO ride_requests (id, rider_user_id, pickup_lat, pickup_lng, radius_km, status, expires_at) VALUES
+			('req-nooffer', 999, 41.0, 69.0, 3.0, 'PENDING', '2099-12-31 23:59:59')`)
+
+		assignSvc := services.NewAssignmentService(db, nil, nil, &config.Config{})
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/driver/accept-request", bytes.NewBufferString(`{"request_id":"req-nooffer"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		injectDriverContext(c, 1)
+
+		DriverAcceptRequest(db, assignSvc, nil, nil, nil)(c)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+		}
+		var got map[string]interface{}
+		_ = json.Unmarshal(w.Body.Bytes(), &got)
+		if got["ok"] != false || got["code"] != CodeRequestUnavailable {
+			t.Fatalf("body = %#v", got)
+		}
+		var st string
+		_ = db.QueryRow(`SELECT status FROM ride_requests WHERE id='req-nooffer'`).Scan(&st)
+		if st != "PENDING" {
+			t.Fatalf("request status = %q, want PENDING", st)
 		}
 	})
 

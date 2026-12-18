@@ -59,7 +59,8 @@ func setupRiderAuthDB(t *testing.T, name string) *sql.DB {
 		id INTEGER PRIMARY KEY,
 		role TEXT NOT NULL,
 		telegram_id INTEGER NOT NULL DEFAULT 0,
-		phone TEXT
+		phone TEXT,
+		rider_token_version INTEGER NOT NULL DEFAULT 0
 	)`)
 	exec(`CREATE TABLE rider_login_codes (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -542,4 +543,224 @@ func extractOTPFromMessage(t *testing.T, text string) string {
 		t.Fatalf("no code found in delivered message: %q", text)
 	}
 	return m[1]
+}
+
+// Logout must kill the access token immediately (not after its 60-minute TTL),
+// fire the revocation hook (closes live WebSockets), and a fresh login after
+// logout must work.
+func TestLogout_RevokesOutstandingAccessToken(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_logout_access")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (7, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newRiderAuthSvc(t, db, &fakeRiderBot{}, "432198")
+	var revoked []int64
+	svc.SetOnSessionsRevoked(func(uid int64) { revoked = append(revoked, uid) })
+
+	if _, err := svc.RequestCode(context.Background(), "+998901234567"); err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := svc.VerifyCode(context.Background(), "+998901234567", "432198")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyAccessToken(tokens.AccessToken); err != nil {
+		t.Fatalf("pre-logout VerifyAccessToken: %v", err)
+	}
+	if err := svc.Logout(context.Background(), 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyAccessToken(tokens.AccessToken); !errors.Is(err, ErrRiderAuthTokenRevoked) {
+		t.Fatalf("post-logout VerifyAccessToken err=%v, want ErrRiderAuthTokenRevoked", err)
+	}
+	if len(revoked) != 1 || revoked[0] != 7 {
+		t.Fatalf("revocation hook calls = %v, want [7]", revoked)
+	}
+
+	// Log in again: the new token carries the bumped version and is valid.
+	if _, err := db.Exec(`DELETE FROM rider_login_codes`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RequestCode(context.Background(), "+998901234567"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := svc.VerifyCode(context.Background(), "+998901234567", "432198")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid, err := svc.VerifyAccessToken(again.AccessToken); err != nil || uid != 7 {
+		t.Fatalf("re-login token: uid=%d err=%v", uid, err)
+	}
+}
+
+// Anonymized (deleted) accounts — telegram_id = -id — fail auth even with a
+// token minted before deletion and never revoked by version.
+func TestVerifyAccessToken_DeletedAccountRejected(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_deleted_acct")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (7, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newRiderAuthSvc(t, db, &fakeRiderBot{}, "432198")
+	tokens, err := svc.tokens.Issue(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE users SET telegram_id = -id, phone = NULL WHERE id = 7`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyAccessToken(tokens.AccessToken); !errors.Is(err, ErrRiderAuthTokenRevoked) {
+		t.Fatalf("deleted account err=%v, want ErrRiderAuthTokenRevoked", err)
+	}
+	if _, err := db.Exec(`DELETE FROM users WHERE id = 7`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyAccessToken(tokens.AccessToken); !errors.Is(err, ErrRiderAuthUserNotFound) {
+		t.Fatalf("missing user err=%v, want ErrRiderAuthUserNotFound", err)
+	}
+}
+
+// A correct code submitted after the attempt limit was reached must not issue
+// tokens, even if the row was not (yet) marked consumed — e.g. a lockout write
+// that raced the correct guess.
+func TestVerifyCode_CorrectCodeAtAttemptLimitRejected(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_verify_limit_race")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (7, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newRiderAuthSvc(t, db, &fakeRiderBot{}, "111122")
+	if _, err := svc.RequestCode(context.Background(), "+998901234567"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate attempts already at the limit while consumed is still 0.
+	if _, err := db.Exec(`UPDATE rider_login_codes SET attempts = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyCode(context.Background(), "+998901234567", "111122"); !errors.Is(err, ErrRiderAuthInvalidCode) {
+		t.Fatalf("correct code at limit: err=%v, want ErrRiderAuthInvalidCode", err)
+	}
+	var sessions int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rider_auth_sessions`).Scan(&sessions)
+	if sessions != 0 {
+		t.Fatalf("sessions issued = %d, want 0", sessions)
+	}
+}
+
+// Concurrent correct guesses: exactly one wins the code.
+func TestVerifyCode_ConcurrentCorrectGuessesIssueOnce(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_verify_concurrent_ok")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (7, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newRiderAuthSvc(t, db, &fakeRiderBot{}, "432198")
+	if _, err := svc.RequestCode(context.Background(), "+998901234567"); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := svc.VerifyCode(context.Background(), "+998901234567", "432198"); err == nil {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("successful verifications = %d, want exactly 1", wins)
+	}
+}
+
+// Concurrent wrong guesses each count toward the lockout.
+func TestVerifyCode_ConcurrentWrongGuessesTripLockout(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_verify_concurrent_bad")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (7, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newRiderAuthSvc(t, db, &fakeRiderBot{}, "432198")
+	if _, err := svc.RequestCode(context.Background(), "+998901234567"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.VerifyCode(context.Background(), "+998901234567", "000000")
+		}()
+	}
+	wg.Wait()
+	var consumed int
+	_ = db.QueryRow(`SELECT consumed FROM rider_login_codes ORDER BY id DESC LIMIT 1`).Scan(&consumed)
+	if consumed != 1 {
+		t.Fatalf("code not locked after concurrent wrong guesses (consumed=%d)", consumed)
+	}
+	if _, err := svc.VerifyCode(context.Background(), "+998901234567", "432198"); err == nil {
+		t.Fatal("correct code must fail after lockout")
+	}
+}
+
+// Parallel request-code calls for one phone mint exactly one code (the
+// cooldown is enforced inside the INSERT, not by a separate read).
+func TestRequestCode_ParallelRequestsMintOneCode(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_parallel_request")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (1, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	bot := &fakeRiderBot{}
+	svc := newRiderAuthSvc(t, db, bot, "123456")
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.RequestCode(context.Background(), "+998901234567")
+		}()
+	}
+	wg.Wait()
+	var rows int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM rider_login_codes`).Scan(&rows)
+	if rows != 1 || len(bot.sent) != 1 {
+		t.Fatalf("rows=%d sends=%d, want 1/1", rows, len(bot.sent))
+	}
+}
+
+func TestSetJWTSecret(t *testing.T) {
+	db := setupRiderAuthDB(t, "rider_auth_jwt_secret")
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (7, 'rider', 555, '+998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newRiderAuthSvc(t, db, &fakeRiderBot{}, "432198")
+	if err := svc.SetJWTSecret("too-short"); err == nil {
+		t.Fatal("short secret must be rejected")
+	}
+	legacy, err := svc.tokens.Issue(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetJWTSecret(strings.Repeat("k", 32)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.VerifyAccessToken(legacy.AccessToken); err == nil {
+		t.Fatal("token signed with the bot-token-derived key must not verify after switching")
+	}
+	fresh, err := svc.tokens.Issue(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid, err := svc.VerifyAccessToken(fresh.AccessToken); err != nil || uid != 7 {
+		t.Fatalf("fresh token uid=%d err=%v", uid, err)
+	}
 }

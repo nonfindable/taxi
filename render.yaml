@@ -16,6 +16,12 @@ services:
     envVars:
       - key: RIDER_BOT_TOKEN
         sync: false
+      # Signs native rider access JWTs. >= 32 bytes (openssl rand -hex 32).
+      # Unset → legacy key derived from RIDER_BOT_TOKEN plus a startup warning.
+      # Setting or rotating it invalidates outstanding access tokens; the apps
+      # recover through /v1/rider/auth/refresh.
+      - key: RIDER_JWT_SECRET
+        sync: false
       - key: DRIVER_BOT_TOKEN
         sync: false
       - key: TURSO_DATABASE_URL
@@ -32,6 +38,8 @@ services:
         sync: false
       # Admin surface. Leave blank to keep the admin HTTP API and admin bot
       # disabled — the code fails closed and simply does not mount those routes.
+      # Must be at least 32 characters; a shorter token disables the admin API
+      # (logged at startup) rather than mounting it with a guessable secret.
       - key: ADMIN_API_TOKEN
         sync: false
       - key: ADMIN_BOT_TOKEN

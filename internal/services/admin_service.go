@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -111,32 +112,100 @@ func (s *AdminService) ListDriverLedger(ctx context.Context, driverID int64, lim
 	return s.ledger.ListByDriver(ctx, driverID, limit)
 }
 
+// DriverNotPendingError is returned when an approve/reject decision arrives for an application that is
+// no longer awaiting review. CurrentStatus is the driver's verification_status at that moment.
+// errors.Is(err, repositories.ErrVerificationNotPending) is true for it.
+type DriverNotPendingError struct{ CurrentStatus string }
+
+func (e *DriverNotPendingError) Error() string {
+	return fmt.Sprintf("driver verification is not pending (current status %q)", e.CurrentStatus)
+}
+
+func (e *DriverNotPendingError) Unwrap() error { return repositories.ErrVerificationNotPending }
+
 // SetDriverVerification sets verification_status to "approved" or "rejected". Returns the driver's Telegram ID for notification.
+// See ApplyDriverVerification.
 func (s *AdminService) SetDriverVerification(ctx context.Context, driverUserID int64, status string) (telegramID int64, err error) {
+	return applyDriverVerification(ctx, s.db, s.drivers, driverUserID, status)
+}
+
+// ApplyDriverVerification is the single implementation of an admin approve/reject decision, shared by the
+// admin HTTP API, the admin bot and the driver bot's admin callbacks.
+//
+//   - The status change only applies while the application is pending; otherwise a *DriverNotPendingError
+//     (with the current status) is returned and nothing changes. sql.ErrNoRows when the driver is unknown.
+//   - Reject clears documents and bumps rejection_count/last_rejected_at (migration 065).
+//   - Approve promotes users.role and grants the signup promo once. The "profile approved" Telegram message
+//     is NOT sent here: RunDriverApprovalNotifier is the only sender (approval_notified, migration 029).
+//
+// The rejection message to the driver is left to the caller (it owns the driver bot handle).
+func ApplyDriverVerification(ctx context.Context, db *sql.DB, driverUserID int64, status string) (telegramID int64, err error) {
+	return applyDriverVerification(ctx, db, repositories.NewAdminDriverRepository(db), driverUserID, status)
+}
+
+func applyDriverVerification(ctx context.Context, db *sql.DB, drivers repositories.AdminDriverRepository, driverUserID int64, status string) (int64, error) {
 	if status != "approved" && status != "rejected" {
-		return 0, nil
+		return 0, fmt.Errorf("invalid verification status %q", status)
 	}
-	if err := s.drivers.UpdateVerificationStatus(ctx, driverUserID, status); err != nil {
+	if err := drivers.UpdateVerificationStatus(ctx, driverUserID, status); err != nil {
+		if errors.Is(err, repositories.ErrVerificationNotPending) {
+			cur, serr := drivers.GetDriverVerificationStatus(ctx, driverUserID)
+			if serr != nil {
+				return 0, serr // sql.ErrNoRows: driver does not exist
+			}
+			return 0, &DriverNotPendingError{CurrentStatus: cur}
+		}
 		return 0, err
 	}
-	if status == "approved" {
-		if err := accounting.TryGrantSignupPromoOnce(ctx, s.db, driverUserID); err != nil {
+	if status == "approved" && db != nil {
+		if err := accounting.TryGrantSignupPromoOnce(ctx, db, driverUserID); err != nil {
 			log.Printf("admin_service: signup promo on approve user_id=%d: %v", driverUserID, err)
 		}
 	}
-	telegramID, err = s.drivers.GetDriverTelegramID(ctx, driverUserID)
-	return telegramID, err
+	return drivers.GetDriverTelegramID(ctx, driverUserID)
 }
+
+// ErrDuplicateTopUp is returned by AddDriverBalanceIdempotent when the idempotency key was already used
+// for this driver; the original top-up was applied and nothing changed this time.
+var ErrDuplicateTopUp = errors.New("duplicate top-up request")
+
+// adminTopUpRefType is the driver_ledger.reference_type for idempotent admin cash top-ups.
+const adminTopUpRefType = "admin_topup"
 
 // AddDriverBalance records a cash-wallet top-up only (not promotional credit). Creates driver_ledger CASH_TOPUP + payments deposit.
 func (s *AdminService) AddDriverBalance(ctx context.Context, driverID int64, amountCents int64, note string) error {
+	return s.AddDriverBalanceIdempotent(ctx, driverID, amountCents, note, "")
+}
+
+// AddDriverBalanceIdempotent is AddDriverBalance with an optional client idempotency key. When key is
+// non-empty it is stored as the ledger reference_id (reference_type 'admin_topup'); the UNIQUE index on
+// (driver_id, reference_type, reference_id) rejects a replay atomically, and ErrDuplicateTopUp is returned.
+func (s *AdminService) AddDriverBalanceIdempotent(ctx context.Context, driverID int64, amountCents int64, note, idempotencyKey string) error {
 	if amountCents <= 0 {
 		return nil
 	}
 	if s.db == nil {
 		return nil
 	}
-	return accounting.GrantCashTopUp(ctx, s.db, s.payments, driverID, amountCents, note)
+	key := strings.TrimSpace(idempotencyKey)
+	if key == "" {
+		return accounting.GrantCashTopUp(ctx, s.db, s.payments, driverID, amountCents, note)
+	}
+	err := accounting.GrantCashTopUpWithRef(ctx, s.db, s.payments, driverID, amountCents, note, adminTopUpRefType, key)
+	if err != nil && IsUniqueConstraintErr(err) {
+		return ErrDuplicateTopUp
+	}
+	return err
+}
+
+// AdminInputError is a business-rule rejection whose message is safe to show to the admin client
+// (unlike raw database errors, which must stay server-side).
+type AdminInputError struct{ Msg string }
+
+func (e *AdminInputError) Error() string { return e.Msg }
+
+func adminInputErr(format string, args ...interface{}) error {
+	return &AdminInputError{Msg: fmt.Sprintf(format, args...)}
 }
 
 // AdjustDriverBalance applies a signed manual delta to the driver's cash wallet and total balance, and records an audit ledger entry.
@@ -144,7 +213,7 @@ func (s *AdminService) AddDriverBalance(ctx context.Context, driverID int64, amo
 // Returns final balances and is_active flag after adjustment.
 func (s *AdminService) AdjustDriverBalance(ctx context.Context, driverID int64, delta int64, reason string, adminID int64) (promoBalance, cashBalance, totalBalance int64, isActive int, err error) {
 	if delta == 0 || s.db == nil {
-		return 0, 0, 0, 0, fmt.Errorf("amount must be non-zero")
+		return 0, 0, 0, 0, adminInputErr("amount must be non-zero")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -161,12 +230,12 @@ func (s *AdminService) AdjustDriverBalance(ctx context.Context, driverID int64, 
 
 	// Business rule: any decrease must come entirely from cash_balance; promo_balance is never reduced.
 	if delta < 0 && -delta > cash {
-		return 0, 0, 0, 0, fmt.Errorf("Promo balansni kamaytirib bo‘lmaydi")
+		return 0, 0, 0, 0, adminInputErr("Promo balansni kamaytirib bo‘lmaydi")
 	}
 
 	newTotal := total + delta
 	if newTotal < promo {
-		return 0, 0, 0, 0, fmt.Errorf("new total balance (%d) cannot be less than promo_balance (%d)", newTotal, promo)
+		return 0, 0, 0, 0, adminInputErr("new total balance (%d) cannot be less than promo_balance (%d)", newTotal, promo)
 	}
 	newCash := newTotal - promo
 	if _, err := tx.ExecContext(ctx, `
@@ -222,7 +291,7 @@ func (s *AdminService) AdjustDriverBalance(ctx context.Context, driverID int64, 
 // Records a MANUAL_DEDUCTION ledger entry when effectiveDeduction > 0; does not create any payments row.
 func (s *AdminService) DeductDriverCashBalance(ctx context.Context, driverID int64, amount int64, reason string) (promoBalance, cashBalance, totalBalance int64, isActive int, deducted int64, wasCapped bool, err error) {
 	if amount <= 0 || s.db == nil {
-		return 0, 0, 0, 0, 0, false, fmt.Errorf("amount must be greater than zero")
+		return 0, 0, 0, 0, 0, false, adminInputErr("amount must be greater than zero")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

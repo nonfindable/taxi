@@ -4,23 +4,23 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/google/uuid"
 	"taxi-mvp/internal/abuse"
+	"taxi-mvp/internal/bot/updq"
 	"taxi-mvp/internal/config"
 	"taxi-mvp/internal/domain"
 	"taxi-mvp/internal/legal"
 	"taxi-mvp/internal/repositories"
-	"taxi-mvp/internal/safe"
 	"taxi-mvp/internal/services"
 	"taxi-mvp/internal/utils"
 )
@@ -49,6 +49,9 @@ const (
 	btnDestCustom = "📍 Бошқа манзил"
 )
 
+// riderTripStartedNoCancelMsg is shown when the rider tries to cancel a trip that has already started.
+const riderTripStartedNoCancelMsg = "ℹ️ Сафар аллақачон бошланган — уни бекор қилиб бўлмайди.\n\nМуаммо бўлса, ҳайдовчи билан гаплашинг."
+
 type destinationWebAppPayload struct {
 	Lat  float64 `json:"lat"`
 	Lng  float64 `json:"lng"`
@@ -66,9 +69,13 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 	// Be explicit: WebAppData arrives as a Message update.
 	u.AllowedUpdates = []string{"message", "callback_query"}
 	updates := bot.GetUpdatesChan(u)
+	defer bot.StopReceivingUpdates()
 
-	notified := &notifiedState{}
-	safe.GoSupervised(ctx, "rider_poll_notify", func() { pollAndNotifyRider(ctx, bot, db, cfg, notified) })
+	// Per-chat ordered workers so one rider's slow handler cannot stall every other rider.
+	disp := updq.New("rider_bot_update", riderBotWorkers, riderBotQueueSize, func(update tgbotapi.Update) {
+		handleUpdate(bot, db, cfg, matchService, tripService, update)
+	})
+	defer disp.Close()
 
 	for {
 		select {
@@ -78,58 +85,19 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 			if !ok {
 				return nil
 			}
-			handleUpdate(bot, db, cfg, matchService, tripService, update, notified)
+			if !disp.Dispatch(ctx, update) {
+				return nil
+			}
 		}
 	}
 }
 
-type notifiedState struct {
-	mu       sync.Mutex
-	assigned map[string]struct{}
-	started  map[string]struct{}
-	finished map[string]struct{}
-}
+const (
+	riderBotWorkers   = 16
+	riderBotQueueSize = 64
+)
 
-func (n *notifiedState) markAssigned(requestID string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, ok := n.assigned[requestID]; ok {
-		return false
-	}
-	if n.assigned == nil {
-		n.assigned = make(map[string]struct{})
-	}
-	n.assigned[requestID] = struct{}{}
-	return true
-}
-
-func (n *notifiedState) markStarted(tripID string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, ok := n.started[tripID]; ok {
-		return false
-	}
-	if n.started == nil {
-		n.started = make(map[string]struct{})
-	}
-	n.started[tripID] = struct{}{}
-	return true
-}
-
-func (n *notifiedState) markFinished(tripID string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, ok := n.finished[tripID]; ok {
-		return false
-	}
-	if n.finished == nil {
-		n.finished = make(map[string]struct{})
-	}
-	n.finished[tripID] = struct{}{}
-	return true
-}
-
-func handleUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchService *services.MatchService, tripService *services.TripService, update tgbotapi.Update, notified *notifiedState) {
+func handleUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchService *services.MatchService, tripService *services.TripService, update tgbotapi.Update) {
 	if update.CallbackQuery != nil {
 		if update.CallbackQuery.From != nil && update.CallbackQuery.Message != nil {
 			log.Printf("rider: update callback chat_id=%d from_id=%d data=%q", update.CallbackQuery.Message.Chat.ID, update.CallbackQuery.From.ID, update.CallbackQuery.Data)
@@ -1107,16 +1075,26 @@ func handleCancel(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchSer
 		send(bot, chatID, "❌ Маълумотларингизни олишда хатолик.\n\nИлтимос, қайта уриниб кўринг.")
 		return
 	}
-	// If rider has an active trip (WAITING or STARTED), cancel the trip first ("safarni bekor qilish").
+	// If rider has an active trip, cancel the trip first ("safarni bekor qilish"). Only WAITING/ARRIVED
+	// trips can be cancelled by the rider; a STARTED trip gets a clear explanation instead.
 	if tripService != nil {
-		var tripID string
+		var tripID, tripStatus string
 		err := db.QueryRowContext(ctx, `
-			SELECT id FROM trips
+			SELECT id, status FROM trips
 			WHERE rider_user_id = ?1 AND status IN (?2, ?3, ?4)
 			ORDER BY id DESC LIMIT 1`,
-			userID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&tripID)
+			userID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&tripID, &tripStatus)
+		if err == nil && tripID != "" && tripStatus == domain.TripStatusStarted {
+			send(bot, chatID, riderTripStartedNoCancelMsg)
+			return
+		}
 		if err == nil && tripID != "" {
 			result, err := tripService.CancelByRider(ctx, tripID, userID)
+			if errors.Is(err, domain.ErrInvalidTransition) {
+				// Raced with the driver starting the trip.
+				send(bot, chatID, riderTripStartedNoCancelMsg)
+				return
+			}
 			if err != nil {
 				log.Printf("rider: cancel trip: %v", err)
 				send(bot, chatID, "❌ Сафарни бекор қилиб бўлмади.\n\nИлтимос, қайта уриниб кўринг.")
@@ -1169,22 +1147,6 @@ func handleCancel(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchSer
 	}
 	sendMainMenu(bot, chatID)
 }
-
-func pollAndNotifyRider(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, notified *notifiedState) {
-	tick := time.NewTicker(3 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			notifyTripUpdates(bot, db, notified)
-		}
-	}
-}
-
-// notifyTripUpdates is unused: trip lifecycle (start/finish) is notified by services.TripService.
-func notifyTripUpdates(bot *tgbotapi.BotAPI, db *sql.DB, notified *notifiedState) {}
 
 func formatSummary(km float64, fareAmount int64) string {
 	return fmt.Sprintf("✅ Сафар тугади.\n\n📏 %s\n💰 Нарх: %s сўм", formatKm(km), utils.FormatSoM(fareAmount))

@@ -68,7 +68,10 @@ func setupTryAssignTestDB(t *testing.T) *sql.DB {
 	)`)
 	exec(`CREATE TABLE drivers (
 		user_id INTEGER PRIMARY KEY,
-		verification_status TEXT
+		verification_status TEXT,
+		is_active INTEGER NOT NULL DEFAULT 0,
+		manual_offline INTEGER NOT NULL DEFAULT 0,
+		balance INTEGER NOT NULL DEFAULT 0
 	)`)
 	// Driver legal acceptances so TryAssign passes the legal gate.
 	exec(`INSERT INTO legal_documents (document_type, version, is_active, content) VALUES
@@ -77,8 +80,8 @@ func setupTryAssignTestDB(t *testing.T) *sql.DB {
 	exec(`INSERT INTO legal_acceptances (user_id, document_type, version) VALUES
 		(1, 'driver_terms', 1), (1, 'privacy_policy_driver', 1)`)
 	exec(`INSERT INTO users (id, telegram_id, role) VALUES (1, 100, 'driver')`)
-	// TryAssign requires an approved driver.
-	exec(`INSERT INTO drivers (user_id, verification_status) VALUES (1, 'approved')`)
+	// TryAssign requires an approved, online driver with a positive balance.
+	exec(`INSERT INTO drivers (user_id, verification_status, is_active, manual_offline, balance) VALUES (1, 'approved', 1, 0, 10000)`)
 	return db
 }
 
@@ -326,5 +329,137 @@ func TestExpireAbandonedRequests(t *testing.T) {
 	}
 	if got := statusOf("confirmed"); got != domain.RequestStatusPending {
 		t.Errorf("confirmed requests are handled by the normal expiry path, got %q", got)
+	}
+}
+
+// TryAssign must enforce the same eligibility dispatch applies at offer time:
+// accept is reachable directly (stale Telegram button, POST /driver/accept-request),
+// so each rule is re-checked inside the accept transaction. A refused accept
+// leaves the request PENDING for other drivers.
+func TestTryAssign_RejectsIneligibleDriver(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		setup string // extra SQL run after the default seed
+		notif string // request_notifications status for driver 1; "" = no row
+	}{
+		{"never_offered", ``, ""},
+		{"offer_rejected", ``, domain.NotificationStatusRejected},
+		{"inactive", `UPDATE drivers SET is_active = 0 WHERE user_id = 1`, domain.NotificationStatusSent},
+		{"manual_offline", `UPDATE drivers SET manual_offline = 1 WHERE user_id = 1`, domain.NotificationStatusSent},
+		{"zero_balance", `UPDATE drivers SET balance = 0 WHERE user_id = 1`, domain.NotificationStatusSent},
+		{"cancel_cooldown", `CREATE TABLE driver_cancel_state (driver_user_id INTEGER PRIMARY KEY, cooldown_until TEXT, escalation_level INTEGER NOT NULL DEFAULT 0, updated_at TEXT);
+			INSERT INTO driver_cancel_state (driver_user_id, cooldown_until, escalation_level) VALUES (1, datetime('now', '+10 minutes'), 1)`, domain.NotificationStatusSent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTryAssignTestDB(t)
+			defer db.Close()
+			if _, err := db.Exec(`INSERT INTO ride_requests (id, rider_user_id, status, expires_at)
+				VALUES ('req-e', 999, 'PENDING', '2099-12-31 23:59:59')`); err != nil {
+				t.Fatal(err)
+			}
+			if tc.notif != "" {
+				if _, err := db.Exec(`INSERT INTO request_notifications (request_id, driver_user_id, status) VALUES ('req-e', 1, ?1)`, tc.notif); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.setup != "" {
+				if _, err := db.Exec(tc.setup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			svc := NewAssignmentService(db, nil, nil, &config.Config{})
+			assigned, tripID, err := svc.TryAssign(ctx, "req-e", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if assigned || tripID != "" {
+				t.Fatalf("assigned=%v tripID=%q, want refused", assigned, tripID)
+			}
+			var st string
+			if err := db.QueryRow(`SELECT status FROM ride_requests WHERE id='req-e'`).Scan(&st); err != nil {
+				t.Fatal(err)
+			}
+			if st != domain.RequestStatusPending {
+				t.Fatalf("request status=%q, want PENDING", st)
+			}
+			var trips int
+			_ = db.QueryRow(`SELECT COUNT(*) FROM trips`).Scan(&trips)
+			if trips != 0 {
+				t.Fatalf("trips=%d, want 0", trips)
+			}
+		})
+	}
+}
+
+// INFINITE_DRIVER_BALANCE disables the balance rule, exactly as in dispatch; an
+// expired (TIMEOUT) offer for a still-PENDING request may still be accepted.
+func TestTryAssign_InfiniteBalanceAndTimedOutOffer(t *testing.T) {
+	db := setupTryAssignTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	_, _ = db.Exec(`UPDATE drivers SET balance = 0 WHERE user_id = 1`)
+	_, _ = db.Exec(`INSERT INTO ride_requests (id, rider_user_id, status, expires_at) VALUES ('req-i', 999, 'PENDING', '2099-12-31 23:59:59')`)
+	_, _ = db.Exec(`INSERT INTO request_notifications (request_id, driver_user_id, status) VALUES ('req-i', 1, 'TIMEOUT')`)
+	svc := NewAssignmentService(db, nil, nil, &config.Config{InfiniteDriverBalance: true})
+	assigned, tripID, err := svc.TryAssign(ctx, "req-i", 1)
+	if err != nil || !assigned || tripID == "" {
+		t.Fatalf("assigned=%v tripID=%q err=%v, want assigned", assigned, tripID, err)
+	}
+}
+
+// Reassigning a requeued request must not destroy the cancelled trip: it is
+// moved, with its GPS trace, into trips_archive / trip_locations_archive.
+func TestTryAssign_ReassignArchivesCancelledTrip(t *testing.T) {
+	db := setupTryAssignTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	exec := func(q string, args ...interface{}) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Full trips column set as in production, plus the 070 archive tables.
+	exec(`DROP TABLE trips`)
+	exec(`CREATE TABLE trips (
+		id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, driver_user_id INTEGER NOT NULL, rider_user_id INTEGER NOT NULL,
+		status TEXT NOT NULL, started_at TEXT, finished_at TEXT, distance_m INTEGER NOT NULL DEFAULT 0, fare_amount INTEGER NOT NULL DEFAULT 0,
+		cancelled_at TEXT, cancelled_by VARCHAR(20), cancel_reason TEXT, rider_bonus_used INTEGER NOT NULL DEFAULT 0,
+		arrived_at TEXT, arrived_rider_notified_at TEXT)`)
+	exec(`CREATE TABLE trip_locations (id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, ts TEXT NOT NULL)`)
+	exec(`CREATE TABLE trips_archive (
+		id TEXT PRIMARY KEY, request_id TEXT NOT NULL, driver_user_id INTEGER NOT NULL, rider_user_id INTEGER NOT NULL,
+		status TEXT NOT NULL, started_at TEXT, finished_at TEXT, distance_m INTEGER NOT NULL DEFAULT 0, fare_amount INTEGER NOT NULL DEFAULT 0,
+		cancelled_at TEXT, cancelled_by VARCHAR(20), cancel_reason TEXT, rider_bonus_used INTEGER NOT NULL DEFAULT 0,
+		arrived_at TEXT, arrived_rider_notified_at TEXT, archived_at TEXT NOT NULL DEFAULT (datetime('now')), archive_reason TEXT)`)
+	exec(`CREATE TABLE trip_locations_archive (id INTEGER PRIMARY KEY, trip_id TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, ts TEXT NOT NULL, archived_at TEXT NOT NULL DEFAULT (datetime('now')))`)
+
+	exec(`INSERT INTO ride_requests (id, rider_user_id, status, expires_at) VALUES ('req-r', 999, 'PENDING', '2099-12-31 23:59:59')`)
+	exec(`INSERT INTO trips (id, request_id, driver_user_id, rider_user_id, status, cancelled_by) VALUES ('old-trip', 'req-r', 7, 999, ?1, 'driver')`, domain.TripStatusCancelledByDriver)
+	exec(`INSERT INTO trip_locations (trip_id, lat, lng, ts) VALUES ('old-trip', 41.1, 69.1, '2026-01-01 10:00:00'), ('old-trip', 41.2, 69.2, '2026-01-01 10:00:05')`)
+	exec(`INSERT INTO request_notifications (request_id, driver_user_id, status) VALUES ('req-r', 1, 'SENT')`)
+
+	svc := NewAssignmentService(db, nil, nil, &config.Config{})
+	assigned, tripID, err := svc.TryAssign(ctx, "req-r", 1)
+	if err != nil || !assigned || tripID == "" {
+		t.Fatalf("assigned=%v tripID=%q err=%v", assigned, tripID, err)
+	}
+	var archived int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM trips_archive WHERE id='old-trip' AND request_id='req-r' AND driver_user_id=7 AND status=?1 AND archive_reason='request_reassigned'`,
+		domain.TripStatusCancelledByDriver).Scan(&archived)
+	if archived != 1 {
+		t.Fatalf("cancelled trip not archived (rows=%d)", archived)
+	}
+	var pts int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM trip_locations_archive WHERE trip_id='old-trip'`).Scan(&pts)
+	if pts != 2 {
+		t.Fatalf("archived GPS points=%d, want 2", pts)
+	}
+	var live int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM trips WHERE request_id='req-r'`).Scan(&live)
+	if live != 1 {
+		t.Fatalf("trips rows for request=%d, want only the new trip", live)
 	}
 }

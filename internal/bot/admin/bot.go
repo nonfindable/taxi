@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,7 +15,6 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"github.com/google/uuid"
-	"taxi-mvp/internal/accounting"
 	"taxi-mvp/internal/cloudinary"
 	"taxi-mvp/internal/config"
 	"taxi-mvp/internal/repositories"
@@ -159,6 +159,8 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 	pubState := &publishState{}
 	placeRepo := repositories.NewPlaceRepo(db)
 	updates := bot.GetUpdatesChan(tgbotapi.NewUpdate(0))
+	// Stop the long-poll goroutine on shutdown so it does not keep a getUpdates connection open.
+	defer bot.StopReceivingUpdates()
 	for {
 		select {
 		case <-ctx.Done():
@@ -241,8 +243,14 @@ func handleUpdate(bot *tgbotapi.BotAPI, cfg *config.Config, db *sql.DB, fareSvc 
 	// Check if we are waiting for a numeric value for a field
 	if update.Message != nil && update.Message.Text != "" {
 		if field, ok := state.get(fromID); ok {
-			handleNumericInput(bot, cfg, fareSvc, state, chatID, fromID, update.Message.Text, field)
-			return
+			if isAdminMenuInput(update.Message.Text) {
+				// /start, /cancel and menu buttons leave the numeric prompt instead of
+				// being rejected as "not a number" forever.
+				state.clear(fromID)
+			} else {
+				handleNumericInput(bot, cfg, fareSvc, state, chatID, fromID, update.Message.Text, field)
+				return
+			}
 		}
 	}
 
@@ -265,7 +273,16 @@ func handleUpdate(bot *tgbotapi.BotAPI, cfg *config.Config, db *sql.DB, fareSvc 
 	}
 
 	switch text {
+	case "/cancel":
+		state.clear(fromID)
+		placeState.clear(fromID)
+		if pubState != nil {
+			pubState.clear(fromID)
+		}
+		sendMessage(bot, chatID, "❎ Бекор қилинди.")
+		sendMainMenu(bot, chatID)
 	case "/start":
+		state.clear(fromID)
 		placeState.clear(fromID)
 		if pubState != nil {
 			pubState.clear(fromID)
@@ -329,6 +346,18 @@ func handleUpdate(bot *tgbotapi.BotAPI, cfg *config.Config, db *sql.DB, fareSvc 
 		placeState.clear(fromID)
 		sendMainMenu(bot, chatID)
 	}
+}
+
+// isAdminMenuInput reports whether text is a command or reply-keyboard button that should be handled as
+// navigation even while a numeric fare value is awaited.
+func isAdminMenuInput(text string) bool {
+	switch strings.TrimSpace(text) {
+	case "/start", "/cancel", "/publish", "/cancel_publish", "/add_place", "/delete_place",
+		btnFareMenu, btnPublishPost, btnCancelPublish, btnBaseFare, btnTier0_1, btnTier1_2, btnTier2Plus,
+		btnCommissionPct, btnViewTariff, btnBack, btnAddPlace:
+		return true
+	}
+	return false
 }
 
 func handlePublishMessage(bot *tgbotapi.BotAPI, cfg *config.Config, db *sql.DB, chatID, adminTelegramID int64, msg *tgbotapi.Message) bool {
@@ -474,91 +503,63 @@ func handleApprovalCallback(bot *tgbotapi.BotAPI, cfg *config.Config, db *sql.DB
 		return
 	}
 	ctx := context.Background()
-	var driverTgID int64
-	var currentStatus string
-	var approvalNotified int
-	if err := db.QueryRowContext(ctx, `
-		SELECT u.telegram_id, COALESCE(d.verification_status, ''), COALESCE(d.approval_notified, 0)
-		FROM drivers d JOIN users u ON u.id = d.user_id
-		WHERE d.user_id = ?1`, driverUserID).Scan(&driverTgID, &currentStatus, &approvalNotified); err != nil {
-		log.Printf("admin bot: load driver for verify callback user_id=%d: %v", driverUserID, err)
-		return
+	status := "approved"
+	if strings.HasPrefix(data, "reject_driver_") {
+		status = "rejected"
 	}
-	if strings.HasPrefix(data, "approve_driver_") {
-		if currentStatus == "approved" {
-			// Already approved: just reflect this in admin message if possible.
-			if q.Message != nil {
-				edit := tgbotapi.NewEditMessageText(q.Message.Chat.ID, q.Message.MessageID,
-					fmt.Sprintf("✅ Ҳайдовчи аллақачон тасдиқланган (user_id=%d).", driverUserID))
-				_, _ = bot.Request(edit)
-			}
+	// Shared implementation (also used by the HTTP admin API): only a pending application can be decided,
+	// so approve-after-reject / reject-after-approve and double clicks change nothing. Reject bumps
+	// rejection_count; approve promotes the role and grants the signup promo once. The approval message
+	// to the driver is sent only by RunDriverApprovalNotifier (approval_notified), never from here.
+	driverTgID, err := services.ApplyDriverVerification(ctx, db, driverUserID, status)
+	if err != nil {
+		var notPending *services.DriverNotPendingError
+		if errors.As(err, &notPending) {
+			log.Printf("admin bot: %s ignored, verification not pending user_id=%d current=%q", status, driverUserID, notPending.CurrentStatus)
+			editAdminDecisionMessage(bot, q, fmt.Sprintf("ℹ️ Ариза энди кутилмоқда эмас (user_id=%d).\nЖорий ҳолат: %s", driverUserID, verificationStatusLabel(notPending.CurrentStatus)))
 			return
 		}
-		// Approve driver.
-		if _, err := db.ExecContext(ctx, `UPDATE drivers SET verification_status = 'approved' WHERE user_id = ?1`, driverUserID); err != nil {
-			log.Printf("admin bot: approve driver update error user_id=%d: %v", driverUserID, err)
-			return
-		}
-		// Promote to role='driver' now (the driver-bot /start no longer clobbers it).
-		// RequireDriverAuth resolves the driver role from users.role, so an approved
-		// driver whose role is still 'rider' would be refused every driver route.
-		if _, err := db.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
-			log.Printf("admin bot: set driver role user_id=%d: %v", driverUserID, err)
-		}
-		if err := accounting.TryGrantSignupPromoOnce(ctx, db, driverUserID); err != nil {
-			log.Printf("admin bot: signup promo grant user_id=%d: %v", driverUserID, err)
-		}
-		// Do not send to driver from admin bot (driver has no chat with admin bot → "chat not found").
-		// Driver approval notifier sends approval + bonus + keyboard via driver bot.
-
-		// Update admin message to show success and remove buttons.
+		log.Printf("admin bot: %s driver error user_id=%d: %v", status, driverUserID, err)
 		if q.Message != nil {
-			editText := tgbotapi.NewEditMessageText(q.Message.Chat.ID, q.Message.MessageID,
-				fmt.Sprintf("✅ Ҳайдовчи тасдиқланди (user_id=%d).", driverUserID))
-			_, _ = bot.Request(editText)
-			clearMarkup := tgbotapi.NewEditMessageReplyMarkup(q.Message.Chat.ID, q.Message.MessageID, tgbotapi.InlineKeyboardMarkup{})
-			_, _ = bot.Request(clearMarkup)
+			sendMessage(bot, q.Message.Chat.ID, "❌ Ҳолатни янгилаб бўлмади. Қайта уриниб кўринг.")
 		}
 		return
 	}
+	log.Printf("admin_audit: action=verify_driver status=%s driver_id=%d admin_telegram_id=%d via=admin_bot", status, driverUserID, q.From.ID)
 
-	// reject_driver_
-	if currentStatus == "approved" {
-		// Already approved: reflect in admin message if possible.
-		if q.Message != nil {
-			edit := tgbotapi.NewEditMessageText(q.Message.Chat.ID, q.Message.MessageID,
-				fmt.Sprintf("✅ Ҳайдовчи аллақачон тасдиқланган (user_id=%d).", driverUserID))
-			_, _ = bot.Request(edit)
-		}
+	if status == "approved" {
+		editAdminDecisionMessage(bot, q, fmt.Sprintf("✅ Ҳайдовчи тасдиқланди (user_id=%d).", driverUserID))
 		return
 	}
-	// Reset application_admin_sent so re-submitted documents trigger sendAdminApprovalRequest again
-	// (the driver bot skips the admin packet when the flag is still 1).
-	if _, err := db.ExecContext(ctx, `
-		UPDATE drivers
-		SET verification_status = 'rejected',
-		    license_photo_file_id = NULL,
-		    vehicle_doc_file_id = NULL,
-		    application_step = 'license_photo',
-		    application_admin_sent = 0
-		WHERE user_id = ?1`, driverUserID); err != nil {
-		log.Printf("admin bot: reject driver update error user_id=%d: %v", driverUserID, err)
-		return
-	}
+	// Admin bot must not message drivers (no chat with it): notify the rejection via the driver bot.
 	if driverTgID != 0 && driverBot != nil {
 		rej := tgbotapi.NewMessage(driverTgID, "❌ Ҳужжатларингиз тасдиқланмади.\nИлтимос, аниқроқ расм юборинг.")
 		if _, err := driverBot.Send(rej); err != nil {
 			log.Printf("admin bot: notify rejected driver via driver bot send error user_id=%d: %v", driverUserID, err)
 		}
 	}
+	editAdminDecisionMessage(bot, q, fmt.Sprintf("❌ Ҳайдовчи рад этилди (user_id=%d).", driverUserID))
+}
 
-	// Update admin message to show rejection and remove buttons.
-	if q.Message != nil {
-		editText := tgbotapi.NewEditMessageText(q.Message.Chat.ID, q.Message.MessageID,
-			fmt.Sprintf("❌ Ҳайдовчи рад этилди (user_id=%d).", driverUserID))
-		_, _ = bot.Request(editText)
-		clearMarkup := tgbotapi.NewEditMessageReplyMarkup(q.Message.Chat.ID, q.Message.MessageID, tgbotapi.InlineKeyboardMarkup{})
-		_, _ = bot.Request(clearMarkup)
+// editAdminDecisionMessage replaces the approval packet's button message text and removes its buttons.
+func editAdminDecisionMessage(bot *tgbotapi.BotAPI, q *tgbotapi.CallbackQuery, text string) {
+	if q == nil || q.Message == nil {
+		return
+	}
+	_, _ = bot.Request(tgbotapi.NewEditMessageText(q.Message.Chat.ID, q.Message.MessageID, text))
+	_, _ = bot.Request(tgbotapi.NewEditMessageReplyMarkup(q.Message.Chat.ID, q.Message.MessageID, tgbotapi.InlineKeyboardMarkup{}))
+}
+
+func verificationStatusLabel(st string) string {
+	switch st {
+	case "approved":
+		return "✅ тасдиқланган"
+	case "rejected":
+		return "❌ рад этилган"
+	case "":
+		return "ҳужжатлар юборилмаган"
+	default:
+		return st
 	}
 }
 

@@ -88,6 +88,19 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 	if affected == 0 {
 		return false, "", nil // another driver already accepted or request expired
 	}
+	// Eligibility is re-checked inside the transaction, after the CAS, so a
+	// rejection rolls the request straight back to PENDING for other drivers.
+	// Dispatch filters on all of these at offer time, but accept is reachable
+	// directly (a stale Telegram button, POST /driver/accept-request with any
+	// request id), so without this a driver who was never offered the ride, who
+	// went offline, ran out of balance or is serving a cancellation cooldown could
+	// still take it.
+	if reason, eerr := s.driverAcceptIneligibleReason(ctx, tx, requestID, driverUserID); eerr != nil {
+		return false, "", eerr
+	} else if reason != "" {
+		log.Printf("dispatch_audit: request=%s accept_rejected driver=%d reason=%s", requestID, driverUserID, reason)
+		return false, "", nil
+	}
 	var riderUserID int64
 	err = tx.QueryRowContext(ctx, `SELECT rider_user_id FROM ride_requests WHERE id = ?1`, requestID).Scan(&riderUserID)
 	if err != nil {
@@ -103,7 +116,14 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 	// the INSERT below fails the unique constraint and no other driver can ever
 	// take the requeued ride (the whole tx rolls back and the request stays
 	// PENDING until it expires). The request is PENDING here, so any surviving
-	// trip for it is necessarily non-active; never delete an active trip.
+	// trip for it is necessarily non-active; never touch an active trip.
+	//
+	// The stale trip and its GPS trace are first copied into trips_archive /
+	// trip_locations_archive (migration 070) in this same transaction, so the
+	// cancellation history survives the reassignment.
+	if err = archiveStaleTripsForRequestTx(ctx, tx, requestID); err != nil {
+		return false, "", err
+	}
 	// Best-effort: drop any GPS points belonging to that stale trip. Orphaned
 	// points are harmless (retention sweeps them) so a missing table in a minimal
 	// test schema must not fail the assignment; the trips delete below is the one
@@ -243,6 +263,126 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 		log.Printf("assignment_service: clear offer messages for request %s: %v", requestID, err)
 	}
 	return true, tripID, nil
+}
+
+// Reasons TryAssign refuses an accept for an ineligible driver (logged only).
+const (
+	acceptRejectNotOffered     = "not_offered"
+	acceptRejectDriverMissing  = "driver_missing"
+	acceptRejectInactive       = "driver_inactive"
+	acceptRejectManualOffline  = "manual_offline"
+	acceptRejectNoBalance      = "balance_not_positive"
+	acceptRejectCancelCooldown = "cancel_cooldown"
+)
+
+// driverAcceptIneligibleReason returns a non-empty reason when driverUserID may
+// not accept requestID. Runs inside the TryAssign transaction.
+//
+// Rules mirror dispatch (MatchService.BroadcastRequest):
+//   - the driver must actually have been offered this request: a
+//     request_notifications row in SENT (offer live) or TIMEOUT (offer window
+//     closed while the request is still PENDING; the Telegram button may still be
+//     visible). REJECTED is refused: that is the driver who declined it, or — see
+//     TripRepo.RequeueParentRideRequest — the driver who accepted and then
+//     cancelled this very request.
+//   - drivers.is_active = 1 and manual_offline = 0;
+//   - balance > 0 unless INFINITE_DRIVER_BALANCE (same rule as dispatch);
+//   - not serving a driver cancellation cooldown (driver_cancel_state).
+func (s *AssignmentService) driverAcceptIneligibleReason(ctx context.Context, tx *sql.Tx, requestID string, driverUserID int64) (string, error) {
+	var notifStatus string
+	err := tx.QueryRowContext(ctx, `
+		SELECT status FROM request_notifications
+		WHERE request_id = ?1 AND driver_user_id = ?2
+		ORDER BY id DESC LIMIT 1`, requestID, driverUserID).Scan(&notifStatus)
+	if err == sql.ErrNoRows {
+		return acceptRejectNotOffered, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if notifStatus != domain.NotificationStatusSent && notifStatus != domain.NotificationStatusTimeout {
+		return acceptRejectNotOffered, nil
+	}
+
+	var isActive, manualOffline, balance int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(is_active, 0), COALESCE(manual_offline, 0), COALESCE(balance, 0)
+		FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&isActive, &manualOffline, &balance)
+	if err == sql.ErrNoRows {
+		return acceptRejectDriverMissing, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if isActive != 1 {
+		return acceptRejectInactive, nil
+	}
+	if manualOffline != 0 {
+		return acceptRejectManualOffline, nil
+	}
+	if (s.cfg == nil || !s.cfg.InfiniteDriverBalance) && balance <= 0 {
+		return acceptRejectNoBalance, nil
+	}
+
+	var cooldownTable int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='driver_cancel_state'`).Scan(&cooldownTable); err != nil {
+		return "", err
+	}
+	if cooldownTable > 0 {
+		var onCooldown int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM driver_cancel_state
+			WHERE driver_user_id = ?1 AND cooldown_until IS NOT NULL AND cooldown_until > datetime('now')`,
+			driverUserID).Scan(&onCooldown); err != nil {
+			return "", err
+		}
+		if onCooldown > 0 {
+			return acceptRejectCancelCooldown, nil
+		}
+	}
+	return "", nil
+}
+
+// archiveStaleTripsForRequestTx copies every non-active trip for requestID, and
+// its GPS points, into trips_archive / trip_locations_archive before TryAssign
+// deletes them to free the UNIQUE trips.request_id. No-op when the archive
+// tables do not exist (database not yet migrated to 070, or a minimal test
+// schema) — the caller then falls back to the previous delete-only behaviour.
+func archiveStaleTripsForRequestTx(ctx context.Context, tx *sql.Tx, requestID string) error {
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('trips_archive','trip_locations_archive')`).Scan(&n); err != nil {
+		return err
+	}
+	if n < 2 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO trips_archive (
+			id, request_id, driver_user_id, rider_user_id, status, started_at, finished_at,
+			distance_m, fare_amount, cancelled_at, cancelled_by, cancel_reason,
+			rider_bonus_used, arrived_at, arrived_rider_notified_at, archived_at, archive_reason)
+		SELECT id, request_id, driver_user_id, rider_user_id, status, started_at, finished_at,
+			distance_m, fare_amount, cancelled_at, cancelled_by, cancel_reason,
+			rider_bonus_used, arrived_at, arrived_rider_notified_at, datetime('now'), 'request_reassigned'
+		FROM trips
+		WHERE request_id = ?1 AND status NOT IN (?2, ?3, ?4)`,
+		requestID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted); err != nil {
+		return fmt.Errorf("archive stale trip: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO trip_locations_archive (id, trip_id, lat, lng, ts, archived_at)
+		SELECT id, trip_id, lat, lng, ts, datetime('now')
+		FROM trip_locations
+		WHERE trip_id IN (
+			SELECT id FROM trips
+			WHERE request_id = ?1 AND status NOT IN (?2, ?3, ?4)
+		)`,
+		requestID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted); err != nil {
+		return fmt.Errorf("archive stale trip locations: %w", err)
+	}
+	return nil
 }
 
 // RunExpiryWorker runs every 5 seconds: marks expired PENDING requests as EXPIRED and notifies each rider "Haydovchi topilmadi."

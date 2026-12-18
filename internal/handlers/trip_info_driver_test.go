@@ -255,3 +255,67 @@ func TestTripInfo_PhoneNumbersRequireAuthentication(t *testing.T) {
 		t.Errorf("authenticated driver rider_phone = %q, want the rider's number", got)
 	}
 }
+
+// Anonymous capability-URL reads: live trips only, and never pickup / drop
+// coordinates. Participants keep the full payload.
+func TestTripInfo_AnonymousLimitedToActiveTripWithoutCoordinates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupTripInfoTestDB(t)
+	defer db.Close()
+
+	_, _ = db.Exec(`INSERT INTO users (id, telegram_id, role, name, phone) VALUES
+		(7, 700, 'driver', 'Driver Seven', '+998900000007'),
+		(2, 200, 'rider', 'Rider Two', '+998900000002')`)
+	_, _ = db.Exec(`INSERT INTO drivers (user_id, last_lat, last_lng, phone, car_type, color, plate, plate_number)
+		VALUES (7, 41.30, 69.28, '+998900000007', 'sedan', 'white', '01A001AA', '01A001AA')`)
+	_, _ = db.Exec(`INSERT INTO ride_requests (id, rider_user_id, pickup_lat, pickup_lng, drop_lat, drop_lng, assigned_driver_user_id)
+		VALUES ('req-a', 2, 41.31, 69.29, 41.35, 69.33, 7), ('req-f', 2, 41.31, 69.29, 41.35, 69.33, 7)`)
+	_, _ = db.Exec(`INSERT INTO trips (id, request_id, driver_user_id, rider_user_id, status, distance_m, fare_amount)
+		VALUES ('trip-a', 'req-a', 7, 2, 'STARTED', 1000, 0), ('trip-f', 'req-f', 7, 2, 'FINISHED', 5000, 9000)`)
+
+	cfg := &config.Config{StartingFee: 4000, PricePerKm: 1500}
+	call := func(tripID string, as *auth.User) (int, map[string]any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		req := httptest.NewRequest(http.MethodGet, "/trip/"+tripID, nil)
+		if as != nil {
+			req = req.WithContext(auth.WithUser(req.Context(), as))
+		}
+		c.Request = req
+		c.Params = gin.Params{{Key: "id", Value: tripID}}
+		TripInfo(db, cfg, nil)(c)
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		return w.Code, body
+	}
+	isZero := func(v any) bool {
+		m, ok := v.(map[string]any)
+		return ok && m["lat"] == float64(0) && m["lng"] == float64(0)
+	}
+
+	code, anon := call("trip-a", nil)
+	if code != http.StatusOK {
+		t.Fatalf("anonymous active trip status=%d", code)
+	}
+	if !isZero(anon["pickup"]) || !isZero(anon["drop"]) {
+		t.Fatalf("anonymous caller got coordinates pickup=%v drop=%v", anon["pickup"], anon["drop"])
+	}
+	if code, _ := call("trip-f", nil); code != http.StatusNotFound {
+		t.Fatalf("anonymous finished trip status=%d, want 404", code)
+	}
+	// Participants (including the weak ?driver_id= viewer) keep coordinates and
+	// can read finished trips.
+	for _, as := range []*auth.User{
+		{UserID: 2, Role: domain.RoleRider},
+		{UserID: 7, Role: domain.RoleDriver, ViewerOnly: true},
+	} {
+		code, body := call("trip-f", as)
+		if code != http.StatusOK {
+			t.Fatalf("participant %+v finished trip status=%d", as, code)
+		}
+		if isZero(body["pickup"]) {
+			t.Fatalf("participant %+v lost pickup coordinates", as)
+		}
+	}
+}

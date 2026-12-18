@@ -94,6 +94,8 @@ type RiderAuthService struct {
 	cfg      RiderAuthConfig
 	now      func() time.Time
 	randCode func() (string, error) // override-able for tests
+
+	onSessionsRevoked func(userID int64)
 }
 
 // NewRiderAuthService wires the service. Any of bot, codes, tokens may NOT
@@ -126,7 +128,7 @@ func NewRiderAuthService(db *sql.DB, codes *repositories.RiderLoginCodesRepo, to
 	if cfg.PerPhoneHourlyWindow == RiderAuthThrottleOff {
 		cfg.PerPhoneHourlyWindow = 0
 	}
-	return &RiderAuthService{
+	s := &RiderAuthService{
 		db:       db,
 		codes:    codes,
 		tokens:   tokens,
@@ -135,6 +137,25 @@ func NewRiderAuthService(db *sql.DB, codes *repositories.RiderLoginCodesRepo, to
 		now:      time.Now,
 		randCode: generateLoginCode,
 	}
+	if tokens != nil && db != nil {
+		tokens.versionOf = func(ctx context.Context, userID int64) (int64, error) {
+			st, err := s.riderTokenState(ctx, userID)
+			if err != nil {
+				return 0, err
+			}
+			return st.version, nil
+		}
+	}
+	return s
+}
+
+// SetJWTSecret switches access-token signing to RIDER_JWT_SECRET. See
+// RiderAuthTokenService.SetJWTSecret.
+func (s *RiderAuthService) SetJWTSecret(secret string) error {
+	if s == nil || s.tokens == nil {
+		return ErrRiderAuthInternal
+	}
+	return s.tokens.SetJWTSecret(secret)
 }
 
 // CodeTTL exposes the configured TTL (used by handler logging only).
@@ -180,35 +201,6 @@ func (s *RiderAuthService) RequestCode(ctx context.Context, rawPhone string) (*R
 	}
 	now := s.now().UTC()
 
-	// Per-phone rate limiting (on by default; see DefaultRiderAuthConfig).
-	if s.cfg.PerPhoneCooldown > 0 {
-		last, err := s.codes.LastCreatedAtForPhone(ctx, phone)
-		if err != nil {
-			s.logOutcome("request_code_lookup_error", phone, uid, tgID, 0, "")
-			return nil, ErrRiderAuthInternal
-		}
-		if last > 0 {
-			elapsed := now.Sub(time.Unix(last, 0))
-			if elapsed < s.cfg.PerPhoneCooldown {
-				retry := s.cfg.PerPhoneCooldown - elapsed
-				s.logOutcome("code_recently_sent", phone, uid, tgID, 0, fmt.Sprintf("retry_after=%ds", int(retry.Seconds())))
-				return nil, &RiderAuthCodeRecentError{RetryAfter: retry}
-			}
-		}
-	}
-	if s.cfg.PerPhoneHourlyMax > 0 && s.cfg.PerPhoneHourlyWindow > 0 {
-		since := now.Add(-s.cfg.PerPhoneHourlyWindow).Unix()
-		count, err := s.codes.CountSinceForPhone(ctx, phone, since)
-		if err != nil {
-			s.logOutcome("request_code_count_error", phone, uid, tgID, 0, "")
-			return nil, ErrRiderAuthInternal
-		}
-		if count >= s.cfg.PerPhoneHourlyMax {
-			s.logOutcome("too_many_codes", phone, uid, tgID, 0, fmt.Sprintf("hourly=%d", count))
-			return nil, ErrRiderAuthTooManyCodes
-		}
-	}
-
 	// Generate code + per-row salt, then store hash only.
 	code, err := s.randCode()
 	if err != nil {
@@ -223,14 +215,29 @@ func (s *RiderAuthService) RequestCode(ctx context.Context, rawPhone string) (*R
 	codeHash := hashCode(code, salt)
 	expiresAt := now.Add(s.cfg.CodeTTL).Unix()
 
-	// Invalidate any older live rows so we never have two valid codes.
-	_ = s.codes.InvalidateActiveForPhone(ctx, phone)
-
-	rowID, err := s.codes.Insert(ctx, phone, codeHash, salt, expiresAt)
+	// Per-phone rate limiting (on by default; see DefaultRiderAuthConfig). The
+	// cooldown and hourly cap are evaluated inside the INSERT itself, so parallel
+	// requests cannot all pass a separate check and each mint a code.
+	var cooldownSince, hourlySince int64
+	hourlyMax := 0
+	if s.cfg.PerPhoneCooldown > 0 {
+		cooldownSince = now.Add(-s.cfg.PerPhoneCooldown).Unix()
+	}
+	if s.cfg.PerPhoneHourlyMax > 0 && s.cfg.PerPhoneHourlyWindow > 0 {
+		hourlySince = now.Add(-s.cfg.PerPhoneHourlyWindow).Unix()
+		hourlyMax = s.cfg.PerPhoneHourlyMax
+	}
+	rowID, inserted, err := s.codes.InsertIfAllowed(ctx, phone, codeHash, salt, expiresAt, now.Unix(), cooldownSince, hourlySince, hourlyMax)
 	if err != nil {
 		s.logOutcome("code_store_error", phone, uid, tgID, 0, "")
 		return nil, ErrRiderAuthInternal
 	}
+	if !inserted {
+		return nil, s.throttleError(ctx, phone, uid, tgID, now)
+	}
+
+	// Invalidate any older live rows so we never have two valid codes.
+	_ = s.codes.InvalidateOtherActiveForPhone(ctx, phone, rowID)
 
 	outcome, sendErr := riderbot.SendLoginCode(s.bot, tgID, code)
 	switch outcome {
@@ -246,6 +253,32 @@ func (s *RiderAuthService) RequestCode(ctx context.Context, rawPhone string) (*R
 		s.logOutcome("send_failed", phone, uid, tgID, 0, fmt.Sprintf("tg_err=%q", errMsgOf(sendErr)))
 		return nil, ErrRiderAuthSendFailed
 	}
+}
+
+// throttleError explains why InsertIfAllowed refused a new code: the cooldown
+// (with a Retry-After) or the hourly cap. Only reached after the atomic insert
+// was rejected, so these reads are informational, not the enforcement.
+func (s *RiderAuthService) throttleError(ctx context.Context, phone string, uid, tgID int64, now time.Time) error {
+	if s.cfg.PerPhoneCooldown > 0 {
+		last, err := s.codes.LastCreatedAtForPhone(ctx, phone)
+		if err != nil {
+			s.logOutcome("request_code_lookup_error", phone, uid, tgID, 0, "")
+			return ErrRiderAuthInternal
+		}
+		if last > 0 {
+			elapsed := now.Sub(time.Unix(last, 0))
+			if elapsed < s.cfg.PerPhoneCooldown {
+				retry := s.cfg.PerPhoneCooldown - elapsed
+				if retry < time.Second {
+					retry = time.Second
+				}
+				s.logOutcome("code_recently_sent", phone, uid, tgID, 0, fmt.Sprintf("retry_after=%ds", int(retry.Seconds())))
+				return &RiderAuthCodeRecentError{RetryAfter: retry}
+			}
+		}
+	}
+	s.logOutcome("too_many_codes", phone, uid, tgID, 0, "")
+	return ErrRiderAuthTooManyCodes
 }
 
 // errMsgOf returns err.Error() or "<nil>" so that audit logs always have a
@@ -288,9 +321,14 @@ func (s *RiderAuthService) VerifyCode(ctx context.Context, rawPhone, rawCode str
 	// Hash submitted code with the row's salt and compare in constant time.
 	submittedHash := hashCode(codeIn, row.Salt)
 	if subtle.ConstantTimeCompare([]byte(row.CodeHash), []byte(submittedHash)) != 1 {
-		attempts, _ := s.codes.IncAttempts(ctx, row.ID)
+		// One atomic UPDATE: increment and consume at the limit, so concurrent
+		// wrong guesses cannot all read the same counter and dodge the lockout.
+		attempts, err := s.codes.RecordFailedAttempt(ctx, row.ID, s.cfg.MaxAttempts)
+		if err != nil {
+			s.logOutcome("verify_attempt_store_error", phone, uid, tgID, row.Attempts, "")
+			return nil, ErrRiderAuthInternal
+		}
 		if attempts >= s.cfg.MaxAttempts {
-			_ = s.codes.MarkConsumed(ctx, row.ID)
 			s.logOutcome("too_many_attempts", phone, uid, tgID, attempts, "")
 			return nil, ErrRiderAuthTooManyAttempts
 		}
@@ -298,9 +336,17 @@ func (s *RiderAuthService) VerifyCode(ctx context.Context, rawPhone, rawCode str
 		return nil, ErrRiderAuthInvalidCode
 	}
 
-	if err := s.codes.MarkConsumed(ctx, row.ID); err != nil {
+	// Redeem conditionally: still unconsumed, unexpired, under the attempt limit
+	// and matching. Only the request whose UPDATE affects the row gets tokens —
+	// a duplicate correct guess or a lockout that landed first is rejected.
+	won, err := s.codes.ConsumeIfValid(ctx, row.ID, row.CodeHash, s.cfg.MaxAttempts, now)
+	if err != nil {
 		s.logOutcome("verify_consume_error", phone, uid, tgID, row.Attempts, "")
 		return nil, ErrRiderAuthInternal
+	}
+	if !won {
+		s.logOutcome("verify_consume_lost", phone, uid, tgID, row.Attempts, "")
+		return nil, ErrRiderAuthInvalidCode
 	}
 
 	tokens, err := s.tokens.Issue(ctx, uid)
@@ -321,17 +367,140 @@ func (s *RiderAuthService) Refresh(ctx context.Context, refreshToken string) (*R
 	return tokens, nil
 }
 
-// Logout implements POST /v1/rider/auth/logout for the given user id.
+// Logout implements POST /v1/rider/auth/logout for the given user id: every
+// refresh token is revoked, every outstanding access token is invalidated
+// (token version bump) and live trip WebSockets are closed via
+// OnSessionsRevoked.
 func (s *RiderAuthService) Logout(ctx context.Context, userID int64) error {
 	if err := s.tokens.RevokeAllForUser(ctx, userID); err != nil {
 		return ErrRiderAuthInternal
 	}
+	if err := bumpRiderTokenVersion(ctx, s.db, userID); err != nil {
+		log.Printf("rider_auth: logout token version bump user_id=%d: %v", userID, err)
+		return ErrRiderAuthInternal
+	}
+	s.notifySessionsRevoked(userID)
 	return nil
 }
 
+// Errors returned by AuthenticateAccessToken besides token-format errors.
+var (
+	// ErrRiderAuthUserNotFound: the token's subject has no users row.
+	ErrRiderAuthUserNotFound = errors.New("rider auth: user not found")
+	// ErrRiderAuthTokenRevoked: logout / account deletion invalidated the token,
+	// or the account was deleted (anonymized).
+	ErrRiderAuthTokenRevoked = errors.New("rider auth: token revoked")
+)
+
+// riderAccessCheckTimeout bounds the DB lookup done by VerifyAccessToken, which
+// has no request context in its (interface-fixed) signature.
+const riderAccessCheckTimeout = 5 * time.Second
+
 // VerifyAccessToken parses a bearer access token and returns the rider user id.
+// Unlike RiderAuthTokenService.VerifyAccess it also enforces revocation
+// (logout / account deletion), so every caller — bearer middleware, optional
+// trip-viewer auth, WebSocket upgrade — rejects revoked tokens.
 func (s *RiderAuthService) VerifyAccessToken(token string) (int64, error) {
-	return s.tokens.VerifyAccess(token)
+	ctx, cancel := context.WithTimeout(context.Background(), riderAccessCheckTimeout)
+	defer cancel()
+	return s.AuthenticateAccessToken(ctx, token)
+}
+
+// AuthenticateAccessToken verifies the JWT and checks the user's current state:
+// the users row must exist, must not be a deleted (anonymized) account, and the
+// token's version must match users.rider_token_version.
+//
+// Errors: token-format/signature/expiry errors, ErrRiderAuthUserNotFound,
+// ErrRiderAuthTokenRevoked, or ErrRiderAuthInternal for DB failures.
+func (s *RiderAuthService) AuthenticateAccessToken(ctx context.Context, token string) (int64, error) {
+	if s == nil || s.tokens == nil {
+		return 0, ErrRiderAuthInternal
+	}
+	claims, err := s.tokens.verifyAccessClaims(token)
+	if err != nil {
+		return 0, err
+	}
+	if s.db == nil {
+		return 0, ErrRiderAuthInternal
+	}
+	st, err := s.riderTokenState(ctx, claims.Sub)
+	if err != nil {
+		return 0, err
+	}
+	if st.deleted || claims.Ver != st.version {
+		return 0, ErrRiderAuthTokenRevoked
+	}
+	return claims.Sub, nil
+}
+
+// SetOnSessionsRevoked registers a callback fired after logout / account
+// deletion (server wiring closes the rider's live WebSockets and drops WS
+// tickets). Must be set before serving traffic.
+func (s *RiderAuthService) SetOnSessionsRevoked(fn func(userID int64)) {
+	if s != nil {
+		s.onSessionsRevoked = fn
+	}
+}
+
+func (s *RiderAuthService) notifySessionsRevoked(userID int64) {
+	if s != nil && s.onSessionsRevoked != nil {
+		s.onSessionsRevoked(userID)
+	}
+}
+
+type riderTokenState struct {
+	version int64
+	deleted bool
+}
+
+// riderTokenState reads users.telegram_id and users.rider_token_version.
+// Deleted accounts are anonymized with telegram_id = -id (DeleteAccount), so a
+// negative telegram_id marks the account as gone. If the rider_token_version
+// column has not been added yet (deploy before migration 069 / startup repair)
+// the version is treated as 0 so auth keeps working; revocation then degrades
+// to refresh-token revocation only.
+func (s *RiderAuthService) riderTokenState(ctx context.Context, userID int64) (riderTokenState, error) {
+	var tg sql.NullInt64
+	var ver sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT telegram_id, rider_token_version FROM users WHERE id = ?1`, userID).Scan(&tg, &ver)
+	if err != nil && isNoSuchColumnErr(err) {
+		ver = sql.NullInt64{}
+		err = s.db.QueryRowContext(ctx, `SELECT telegram_id FROM users WHERE id = ?1`, userID).Scan(&tg)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return riderTokenState{}, ErrRiderAuthUserNotFound
+	}
+	if err != nil {
+		log.Printf("rider_auth: token state lookup user_id=%d: %v", userID, err)
+		return riderTokenState{}, ErrRiderAuthInternal
+	}
+	return riderTokenState{
+		version: ver.Int64,
+		deleted: tg.Valid && tg.Int64 < 0,
+	}, nil
+}
+
+// bumpRiderTokenVersion invalidates every outstanding rider access token for
+// the user. Works with a *sql.DB or *sql.Tx. A missing column (pre-069 schema)
+// is tolerated and logged, matching riderTokenState.
+func bumpRiderTokenVersion(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, userID int64) error {
+	if db == nil {
+		return ErrRiderAuthInternal
+	}
+	_, err := db.ExecContext(ctx,
+		`UPDATE users SET rider_token_version = COALESCE(rider_token_version, 0) + 1 WHERE id = ?1`, userID)
+	if err != nil && isNoSuchColumnErr(err) {
+		log.Printf("rider_auth: users.rider_token_version missing; access tokens for user_id=%d stay valid until expiry (run migration 069)", userID)
+		return nil
+	}
+	return err
+}
+
+func isNoSuchColumnErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "no such column")
 }
 
 // lookupRiderByPhone resolves a normalized E.164 phone to (userID, telegramID).

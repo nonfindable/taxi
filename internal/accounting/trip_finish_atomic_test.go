@@ -46,6 +46,7 @@ func setupFinishAtomicDB(t *testing.T) *sql.DB {
 		rider_user_id INTEGER NOT NULL,
 		status TEXT NOT NULL,
 		finished_at TEXT,
+		distance_m INTEGER NOT NULL DEFAULT 2000, -- meets the promo/referral milestone minimum
 		fare_amount INTEGER,
 		rider_bonus_used INTEGER NOT NULL DEFAULT 0
 	);`)

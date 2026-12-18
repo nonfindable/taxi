@@ -121,3 +121,44 @@ func TestMigration048_IsIdempotent(t *testing.T) {
 		t.Fatalf("migrate up after replaying 048: %v", err)
 	}
 }
+
+// Columns that startup repairs (internal/db/*repair, driverlogincodes) also add must not make
+// `migrate -up` fail with "duplicate column name" when a repair ran before the migration.
+func TestColumnMigrations_TolerateColumnsAddedByRepairs(t *testing.T) {
+	db := openFreshDB(t, "migrations_repair_columns")
+	if err := goose.SetDialect("sqlite3"); err != nil {
+		t.Fatal(err)
+	}
+	dir := migrationsDir(t)
+	ctx := context.Background()
+	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
+		t.Fatalf("migrate up to 35: %v", err)
+	}
+	// Simulate the startup repairs running before 036/037/052.
+	for _, q := range []string{
+		`ALTER TABLE drivers ADD COLUMN legal_terms_prompt_fingerprint TEXT`,
+		`ALTER TABLE drivers ADD COLUMN application_admin_sent INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE drivers ADD COLUMN app_lat REAL`,
+		`ALTER TABLE drivers ADD COLUMN app_location_active INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := goose.UpToContext(ctx, db, dir, 61); err != nil {
+		t.Fatalf("migrate up to 61: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE driver_login_codes ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("migrate up after repairs: %v", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('drivers') WHERE name IN ('app_lng','app_last_seen_at')`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("052 did not add the missing app_* columns (found %d of 2)", n)
+	}
+}

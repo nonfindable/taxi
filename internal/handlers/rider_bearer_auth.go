@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -30,30 +31,33 @@ func RequireRiderBearerAuth(svc *services.RiderAuthService, db *sql.DB) gin.Hand
 			c.Abort()
 			return
 		}
-		userID, err := svc.VerifyAccessToken(token)
-		if err != nil || userID <= 0 {
-			writeRiderAPIError(c, http.StatusUnauthorized, "invalid_token", "Sessiya muddati tugagan yoki token noto‘g‘ri. Qaytadan tizimga kiring.")
-			c.Abort()
-			return
-		}
+		ctx := c.Request.Context()
+		// AuthenticateAccessToken checks signature/expiry AND the user's current
+		// state: the row must exist, must not be a deleted (anonymized) account,
+		// and the token must not predate a logout / account deletion.
+		//
 		// Existence only — do not gate on users.role. The same phone/Telegram row
 		// is often flipped to role=driver when the person also opens the driver bot
 		// (UPSERT overwrites role). Rider OTP still issues tokens for that row;
 		// requiring role=rider then 403s every /v1/rider/* call after a successful
 		// refresh (matches production: refresh 200 → trips/active 403).
 		// Credential type is the authority here, same as driver OTP ignoring role.
-		var exists int
-		if err := db.QueryRowContext(c.Request.Context(), `SELECT 1 FROM users WHERE id = ?1`, userID).Scan(&exists); err != nil {
-			if err == sql.ErrNoRows {
-				writeRiderAPIError(c, http.StatusForbidden, "forbidden", "Foydalanuvchi topilmadi.")
-				c.Abort()
-				return
-			}
+		userID, err := svc.AuthenticateAccessToken(ctx, token)
+		switch {
+		case err == nil && userID > 0:
+		case errors.Is(err, services.ErrRiderAuthUserNotFound):
+			writeRiderAPIError(c, http.StatusForbidden, "forbidden", "Foydalanuvchi topilmadi.")
+			c.Abort()
+			return
+		case errors.Is(err, services.ErrRiderAuthInternal):
 			writeRiderAPIError(c, http.StatusInternalServerError, "internal_error", "Texnik xatolik.")
 			c.Abort()
 			return
+		default:
+			writeRiderAPIError(c, http.StatusUnauthorized, "invalid_token", "Sessiya muddati tugagan yoki token noto‘g‘ri. Qaytadan tizimga kiring.")
+			c.Abort()
+			return
 		}
-		ctx := c.Request.Context()
 		nowStr := time.Now().UTC().Format("2006-01-02 15:04:05")
 		_, _ = db.ExecContext(ctx, `UPDATE users SET rider_app_last_seen_at = ?1 WHERE id = ?2`, nowStr, userID)
 		ctx = auth.WithActionSource(ctx, auth.ActionSourceHTTPApp)

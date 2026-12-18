@@ -116,6 +116,49 @@ func FinishedTripCountAfterCompletingTrip(ctx context.Context, q DBTX, driverUse
 	return n, nil
 }
 
+// Minimum a FINISHED trip must meet to count toward promo / referral milestones
+// (first-3-trip promo, referral reward on the referred driver's 3rd trip).
+// Without a floor a driver could "finish" back-to-back 0 m / 0 so'm trips with a
+// friend as rider and farm the bonuses without carrying anyone.
+const (
+	MilestoneTripMinDistanceM = int64(500) // trips.distance_m >= this
+	MilestoneTripMinFareSoM   = int64(1)   // trips.fare_amount >= this, i.e. fare > 0
+)
+
+// QualifyingTripCountAfterCompletingTrip is FinishedTripCountAfterCompletingTrip restricted to trips that
+// meet the milestone minimum (MilestoneTripMinDistanceM, MilestoneTripMinFareSoM). It also reports whether
+// tripID itself qualifies; a non-qualifying trip never earns a milestone bonus. tripID must be FINISHED.
+func QualifyingTripCountAfterCompletingTrip(ctx context.Context, q DBTX, driverUserID int64, tripID string) (count int64, currentQualifies bool, err error) {
+	tid := strings.TrimSpace(tripID)
+	if tid == "" {
+		return 0, false, fmt.Errorf("finished trip id required")
+	}
+	var st string
+	var distanceM, fare int64
+	err = q.QueryRowContext(ctx, `
+		SELECT status, COALESCE(distance_m, 0), COALESCE(fare_amount, 0)
+		FROM trips WHERE id = ?1 AND driver_user_id = ?2`, tid, driverUserID).Scan(&st, &distanceM, &fare)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return 0, false, fmt.Errorf("trip %q not found for driver %d", tid, driverUserID)
+		}
+		return 0, false, err
+	}
+	if st != domain.TripStatusFinished {
+		return 0, false, fmt.Errorf("trip %q not FINISHED (status=%s)", tid, st)
+	}
+	currentQualifies = distanceM >= MilestoneTripMinDistanceM && fare >= MilestoneTripMinFareSoM
+	err = q.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM trips
+		WHERE driver_user_id = ?1 AND status = ?2
+		  AND COALESCE(distance_m, 0) >= ?3 AND COALESCE(fare_amount, 0) >= ?4`,
+		driverUserID, domain.TripStatusFinished, MilestoneTripMinDistanceM, MilestoneTripMinFareSoM).Scan(&count)
+	if err != nil {
+		return 0, false, err
+	}
+	return count, currentQualifies, nil
+}
+
 // TryGrantSignupPromoOnce grants 20_000 promo once on approval (signup_bonus_paid gate). Ledger + metadata source signup_promo.
 func TryGrantSignupPromoOnce(ctx context.Context, db *sql.DB, driverUserID int64) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -168,12 +211,18 @@ func grantFirstThreeTripPromoInTx(ctx context.Context, tx *sql.Tx, db *sql.DB, d
 	if testSimulatePromoGrantError != nil {
 		return false, 0, testSimulatePromoGrantError
 	}
-	finishedTripCount, err := FinishedTripCountAfterCompletingTrip(ctx, tx, driverUserID, tripID)
+	// Only trips meeting the milestone minimum count, and only such a trip earns.
+	finishedTripCount, qualifies, err := QualifyingTripCountAfterCompletingTrip(ctx, tx, driverUserID, tripID)
 	if err != nil {
 		log.Printf("PROMO_CHECK driver_user_id=%d trip_id=%s computed_count=- err=%v", driverUserID, tripID, err)
 		return false, 0, err
 	}
 	log.Printf("PROMO_CHECK driver_user_id=%d trip_id=%s computed_count=%d referral_user_id=%d", driverUserID, tripID, finishedTripCount, driverUserID)
+	if !qualifies {
+		log.Printf("PROMO_SKIP driver_user_id=%d trip_id=%s computed_count=%d reason=trip_below_minimum min_distance_m=%d min_fare=%d",
+			driverUserID, tripID, finishedTripCount, MilestoneTripMinDistanceM, MilestoneTripMinFareSoM)
+		return false, 0, nil
+	}
 	if finishedTripCount > 3 {
 		log.Printf("PROMO_SKIP driver_user_id=%d trip_id=%s computed_count=%d reason=after_first_three", driverUserID, tripID, finishedTripCount)
 		return false, 0, nil
@@ -220,7 +269,8 @@ func grantFirstThreeTripPromoInTx(ctx context.Context, tx *sql.Tx, db *sql.DB, d
 	return true, tripNum, nil
 }
 
-// TryGrantFirstThreeTripPromo grants +10_000 promo for finished-trip ordinals 1–3 only, once per trip_id.
+// TryGrantFirstThreeTripPromo grants +10_000 promo for qualifying finished-trip ordinals 1–3 only, once per trip_id
+// (see MilestoneTripMinDistanceM / MilestoneTripMinFareSoM).
 // Uses its own transaction (for tests and isolated calls). FinishTrip uses GrantTripFinishPromosAndReferral instead.
 func TryGrantFirstThreeTripPromo(ctx context.Context, db *sql.DB, driverUserID int64, tripID string) (granted bool, tripNum int, err error) {
 	tripID = strings.TrimSpace(tripID)

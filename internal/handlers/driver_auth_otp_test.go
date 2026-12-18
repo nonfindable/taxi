@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	_ "modernc.org/sqlite"
+	"taxi-mvp/internal/auth"
 	"taxi-mvp/internal/repositories"
 	"taxi-mvp/internal/services"
 )
@@ -29,6 +31,7 @@ func (f *fakeTelegramSender) Send(c tgbotapi.Chattable) (tgbotapi.Message, error
 
 func setupOTPTestDB(t *testing.T) *sql.DB {
 	t.Helper()
+	auth.ResetLoginRateLimitersForTest()
 	db, err := sql.Open("sqlite", "file:otp_test?mode=memory&cache=shared")
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +239,9 @@ func TestDriverAuthRequestCode_AllowsApprovedDriverEvenIfUsersRoleRider(t *testi
 	}
 }
 
-func TestDriverAuthVerifyCode_NotRegisteredIs403WithCode(t *testing.T) {
+// verify-code must not reveal registration status: an unknown phone gets the
+// same 400 INVALID_CODE as a wrong code (request-code keeps the distinct codes).
+func TestDriverAuthVerifyCode_NotRegisteredIsGenericInvalidCode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := setupOTPTestDB(t)
 	defer db.Close()
@@ -246,13 +251,13 @@ func TestDriverAuthVerifyCode_NotRegisteredIs403WithCode(t *testing.T) {
 	r.POST("/auth/verify-code", DriverAuthVerifyCode(db, tokens))
 
 	rr := performJSONRequest(r, "POST", "/auth/verify-code", map[string]string{"phone": "+998901234567", "code": "123456"})
-	if rr.Code != http.StatusForbidden {
+	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	var out map[string]any
 	_ = json.Unmarshal(rr.Body.Bytes(), &out)
-	if out["code"] != errDriverAuthNotRegistered {
-		t.Fatalf("code=%v want %v body=%s", out["code"], errDriverAuthNotRegistered, rr.Body.String())
+	if out["code"] != errDriverAuthInvalidCode {
+		t.Fatalf("code=%v want %v body=%s", out["code"], errDriverAuthInvalidCode, rr.Body.String())
 	}
 }
 
@@ -270,9 +275,10 @@ func TestDriverAuthVerifyCode_InvalidCodeIs400WithCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Seed a code different from what we submit.
-	_, err = db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, '999999', 0, ?1, ?2)`,
+	_, err = db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, ?3, 0, ?1, ?2)`,
 		time.Now().UTC().Format("2006-01-02 15:04:05"),
-		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"))
+		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"),
+		mustHashDriverOTP(t, "999999"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,9 +311,10 @@ func TestDriverAuthVerifyCode_IssuesBearerToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, '123456', 0, ?1, ?2)`,
+	_, err = db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, ?3, 0, ?1, ?2)`,
 		time.Now().UTC().Format("2006-01-02 15:04:05"),
-		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"))
+		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"),
+		mustHashDriverOTP(t, "123456"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,9 +353,10 @@ func TestDriverAuthVerifyCode_InvalidatesAfterFiveFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, '123456', 0, ?1, ?2)`,
+	_, err = db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, ?3, 0, ?1, ?2)`,
 		time.Now().UTC().Format("2006-01-02 15:04:05"),
-		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"))
+		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"),
+		mustHashDriverOTP(t, "123456"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,9 +418,10 @@ func TestDriverAuthVerifyCode_ConcurrentWrongGuessesConsumeCode(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO drivers (user_id, verification_status, phone) VALUES (1, 'approved', '998901234567')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, '999999', 0, ?1, ?2)`,
+	if _, err := db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, ?3, 0, ?1, ?2)`,
 		time.Now().UTC().Format("2006-01-02 15:04:05"),
-		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05")); err != nil {
+		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05"),
+		mustHashDriverOTP(t, "999999")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -449,5 +458,123 @@ func TestDriverAuthVerifyCode_ConcurrentWrongGuessesConsumeCode(t *testing.T) {
 	rr := performJSONRequest(r, "POST", "/auth/verify-code", map[string]string{"phone": "998901234567", "code": "999999"})
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("consumed code still accepted: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func mustHashDriverOTP(t *testing.T, code string) string {
+	t.Helper()
+	s, err := hashDriverOTP(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+type capturingTelegramSender struct {
+	mu   sync.Mutex
+	text []string
+}
+
+func (f *capturingTelegramSender) Send(c tgbotapi.Chattable) (tgbotapi.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if mc, ok := c.(tgbotapi.MessageConfig); ok {
+		f.text = append(f.text, mc.Text)
+	}
+	return tgbotapi.Message{}, nil
+}
+
+func seedApprovedDriver(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO users (id, role, telegram_id, phone) VALUES (1, 'driver', 999, '998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO drivers (user_id, verification_status, phone) VALUES (1, 'approved', '998901234567')`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The OTP is stored only as a salted hash, and the request/verify round trip
+// still works with the code delivered over Telegram.
+func TestDriverAuth_CodeStoredHashedAndRoundTrips(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupOTPTestDB(t)
+	defer db.Close()
+	seedApprovedDriver(t, db)
+
+	bot := &capturingTelegramSender{}
+	tokens := services.NewDriverAuthTokenService(repositories.NewDriverAuthSessionsRepo(db))
+	r := gin.New()
+	r.POST("/auth/request-code", DriverAuthRequestCode(db, bot))
+	r.POST("/auth/verify-code", DriverAuthVerifyCode(db, tokens))
+
+	if rr := performJSONRequest(r, "POST", "/auth/request-code", map[string]string{"phone": "998901234567"}); rr.Code != http.StatusOK {
+		t.Fatalf("request-code status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if len(bot.text) != 1 {
+		t.Fatalf("telegram sends=%d", len(bot.text))
+	}
+	// Extract the 6-digit code from the message.
+	var code string
+	for _, f := range strings.Fields(bot.text[0]) {
+		if len(f) == 6 && strings.Trim(f, "0123456789") == "" {
+			code = f
+		}
+	}
+	if code == "" {
+		t.Fatalf("no code in message %q", bot.text[0])
+	}
+	var stored string
+	if err := db.QueryRow(`SELECT code FROM driver_login_codes ORDER BY id DESC LIMIT 1`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == code || strings.Contains(stored, code) || !strings.HasPrefix(stored, driverOTPStoredPrefix) {
+		t.Fatalf("code stored in plaintext or unhashed form: %q", stored)
+	}
+	rr := performJSONRequest(r, "POST", "/auth/verify-code", map[string]string{"phone": "998901234567", "code": code})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("verify-code status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+// Rows written before hashing (bare 6-digit code, in flight at deploy) are
+// treated as invalid rather than accepted in plaintext.
+func TestDriverAuthVerifyCode_LegacyPlaintextRowRejected(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupOTPTestDB(t)
+	defer db.Close()
+	seedApprovedDriver(t, db)
+	if _, err := db.Exec(`INSERT INTO driver_login_codes (user_id, code, used, created_at, expires_at) VALUES (1, '123456', 0, ?1, ?2)`,
+		time.Now().UTC().Format("2006-01-02 15:04:05"),
+		time.Now().UTC().Add(2*time.Minute).Format("2006-01-02 15:04:05")); err != nil {
+		t.Fatal(err)
+	}
+	tokens := services.NewDriverAuthTokenService(repositories.NewDriverAuthSessionsRepo(db))
+	r := gin.New()
+	r.POST("/auth/verify-code", DriverAuthVerifyCode(db, tokens))
+	rr := performJSONRequest(r, "POST", "/auth/verify-code", map[string]string{"phone": "998901234567", "code": "123456"})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("legacy plaintext row must not verify: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+// request-code is rate limited per IP before any phone lookup, so the distinct
+// not-registered / not-approved codes cannot be used to scan phone numbers.
+func TestDriverAuthRequestCode_PerIPRateLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupOTPTestDB(t)
+	defer db.Close()
+	r := gin.New()
+	r.POST("/auth/request-code", DriverAuthRequestCode(db, &fakeTelegramSender{}))
+
+	var last *httptest.ResponseRecorder
+	for i := 0; i < 25; i++ {
+		last = performJSONRequest(r, "POST", "/auth/request-code", map[string]string{"phone": "99890123456" + string(rune('0'+i%10))})
+	}
+	if last.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d want 429 body=%s", last.Code, last.Body.String())
+	}
+	if last.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
 	}
 }

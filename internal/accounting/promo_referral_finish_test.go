@@ -44,11 +44,16 @@ func setupAccountingTestDB(t *testing.T) *sql.DB {
 		referred_user_id INTEGER NOT NULL UNIQUE,
 		created_at TEXT NOT NULL DEFAULT (datetime('now'))
 	);`)
+	// distance_m / fare_amount default to a trip that meets the milestone minimum
+	// (MilestoneTripMinDistanceM / MilestoneTripMinFareSoM) so the ordinal tests
+	// below read as "a real trip"; the farming tests insert 0 m / 0 so'm explicitly.
 	exec(`CREATE TABLE trips (
 		id TEXT PRIMARY KEY,
 		driver_user_id INTEGER NOT NULL,
 		rider_user_id INTEGER NOT NULL,
-		status TEXT NOT NULL
+		status TEXT NOT NULL,
+		distance_m INTEGER NOT NULL DEFAULT 2000,
+		fare_amount INTEGER NOT NULL DEFAULT 12000
 	);`)
 	exec(`CREATE TABLE driver_ledger (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -338,5 +343,84 @@ func TestCountFinishedTripsForDriver_ExcludesNonFinished(t *testing.T) {
 	n, err := CountFinishedTripsForDriver(ctx, db, 1)
 	if err != nil || n != 1 {
 		t.Fatalf("count=%d err=%v", n, err)
+	}
+}
+
+// Trips below the milestone minimum (0 m / 0 so'm "finished" back-to-back with a
+// friend as rider) must neither earn the first-3-trip promo nor count toward it.
+func TestTryGrantFirstThreeTripPromo_NonQualifyingTripsDoNotCount(t *testing.T) {
+	db := setupAccountingTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	_, _ = db.Exec(`INSERT INTO users (id) VALUES (1)`)
+	_, _ = db.Exec(`INSERT INTO drivers (user_id) VALUES (1)`)
+	insert := func(id string, distanceM, fare int64) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO trips (id, driver_user_id, rider_user_id, status, distance_m, fare_amount) VALUES (?1, 1, 2, ?2, ?3, ?4)`,
+			id, domain.TripStatusFinished, distanceM, fare); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		id        string
+		distanceM int64
+		fare      int64
+	}{
+		{"zero", 0, 0},
+		{"short", MilestoneTripMinDistanceM - 1, 10000},
+		{"free", 5000, 0},
+	}
+	for _, c := range cases {
+		insert(c.id, c.distanceM, c.fare)
+		g, n, err := TryGrantFirstThreeTripPromo(ctx, db, 1, c.id)
+		if err != nil || g {
+			t.Fatalf("%s: want no grant got granted=%v num=%v err=%v", c.id, g, n, err)
+		}
+	}
+	// The first qualifying trip is ordinal 1 even after three junk trips.
+	insert("real", MilestoneTripMinDistanceM, 10000)
+	g, n, err := TryGrantFirstThreeTripPromo(ctx, db, 1, "real")
+	if err != nil || !g || n != 1 {
+		t.Fatalf("first qualifying trip: want granted num=1 got granted=%v num=%v err=%v", g, n, err)
+	}
+	var bal int
+	_ = db.QueryRow(`SELECT promo_balance FROM drivers WHERE user_id=1`).Scan(&bal)
+	if bal != int(FirstThreeTripPromoSoM) {
+		t.Fatalf("promo want %d got %d", FirstThreeTripPromoSoM, bal)
+	}
+}
+
+func TestTryGrantReferralReward_NonQualifyingTripsDoNotCount(t *testing.T) {
+	db := setupAccountingTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	_, _ = db.Exec(`INSERT INTO users (id, referral_code) VALUES (10, 'inv1')`)
+	_, _ = db.Exec(`INSERT INTO users (id, referred_by) VALUES (11, 'inv1')`)
+	_, _ = db.Exec(`INSERT INTO drivers (user_id) VALUES (10)`)
+	_, _ = db.Exec(`INSERT INTO drivers (user_id) VALUES (11)`)
+	insert := func(id string, distanceM, fare int64) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO trips (id, driver_user_id, rider_user_id, status, distance_m, fare_amount) VALUES (?1, 11, 20, ?2, ?3, ?4)`,
+			id, domain.TripStatusFinished, distanceM, fare); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"j1", "j2", "j3"} {
+		insert(id, 0, 0)
+		r, err := TryGrantReferralReward(ctx, db, 11, id)
+		if err != nil || r.Granted || r.Reason != ReferralRewardReasonTripNotQualifying {
+			t.Fatalf("%s: want trip_not_qualifying got %+v err=%v", id, r, err)
+		}
+	}
+	insert("r1", 1000, 9000)
+	insert("r2", 1000, 9000)
+	r, err := TryGrantReferralReward(ctx, db, 11, "r2")
+	if err != nil || r.Granted || r.Reason != ReferralRewardReasonNotEnoughTrips {
+		t.Fatalf("after 2 qualifying: %+v err=%v", r, err)
+	}
+	insert("r3", 1000, 9000)
+	r, err = TryGrantReferralReward(ctx, db, 11, "r3")
+	if err != nil || !r.Granted {
+		t.Fatalf("3rd qualifying trip should grant: %+v err=%v", r, err)
 	}
 }

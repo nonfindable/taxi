@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -34,9 +35,12 @@ type Config struct {
 	AdminID                      int64  // Telegram user ID of the admin (only this user can use admin bot fare menu)
 	AdminBotToken                string // Telegram bot token for admin bot (optional; if empty, admin bot is not started)
 	AdminAPIToken                string // Required to mount /admin HTTP API; Bearer token for dashboard. If empty, admin routes are not mounted.
-	InfiniteDriverBalance        bool   // If true, dispatch ignores balance and no commission is deducted (temporary launch mode). Default false.
-	CommissionPercent            int    // Commission percentage on fare when InfiniteDriverBalance is false (e.g. 5 or 10)
-	DispatchDebug                bool   // If true, emit verbose dispatch/grid debug logs
+	// RiderJWTSecret signs native rider access JWTs (env RIDER_JWT_SECRET, >= 32 bytes).
+	// Empty → legacy key derived from RIDER_BOT_TOKEN (a loud warning is logged at startup).
+	RiderJWTSecret        string
+	InfiniteDriverBalance bool // If true, dispatch ignores balance and no commission is deducted (temporary launch mode). Default false.
+	CommissionPercent     int  // Commission percentage on fare when InfiniteDriverBalance is false (e.g. 5 or 10)
+	DispatchDebug         bool // If true, emit verbose dispatch/grid debug logs
 	// WSAllowedOrigins: origins allowed for WebSocket CheckOrigin (from WS_ALLOWED_ORIGINS). Empty → derived from WebAppURL.
 	WSAllowedOrigins []string
 	// Dispatch tuning: priority queue (one driver at a time, then next after timeout)
@@ -85,6 +89,7 @@ func Load() (*Config, error) {
 		AdminID:                      getEnvInt64("ADMIN_ID", 0),
 		AdminBotToken:                getEnvFirst("ADMIN_BOT_TOKEN", "ADMIN_BOT", ""),
 		AdminAPIToken:                strings.TrimSpace(os.Getenv("ADMIN_API_TOKEN")),
+		RiderJWTSecret:               strings.TrimSpace(os.Getenv("RIDER_JWT_SECRET")),
 		InfiniteDriverBalance:        envTruthy("INFINITE_DRIVER_BALANCE", false),
 		CommissionPercent:            getEnvInt("COMMISSION_PERCENT", 5),
 		DispatchDebug:                getEnv("DISPATCH_DEBUG", "") == "true" || getEnv("DISPATCH_DEBUG", "") == "1",
@@ -104,6 +109,10 @@ func Load() (*Config, error) {
 	if cfg.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL or TURSO_DATABASE_URL + TURSO_AUTH_TOKEN required")
 	}
+	if cfg.RiderJWTSecret != "" && len(cfg.RiderJWTSecret) < MinRiderJWTSecretLen {
+		return nil, fmt.Errorf("RIDER_JWT_SECRET must be at least %d bytes (got %d); generate one with: openssl rand -hex 32", MinRiderJWTSecretLen, len(cfg.RiderJWTSecret))
+	}
+	logInsecureAuthFlags(cfg)
 
 	return cfg, nil
 }
@@ -286,4 +295,30 @@ func getDatabaseURL() string {
 		return url + sep + "authToken=" + token
 	}
 	return ""
+}
+
+// MinRiderJWTSecretLen is the minimum RIDER_JWT_SECRET length in bytes. Kept in
+// sync with services.MinRiderJWTSecretLen (config cannot import services).
+const MinRiderJWTSecretLen = 32
+
+// logInsecureAuthFlags warns loudly at startup about settings that weaken
+// authentication. There is no APP_ENV / production notion in this config, so
+// these are warnings rather than a refusal to start; the process may be a
+// local/dev instance. RENDER=true (set by Render on every service) is used only
+// to make the message more explicit.
+func logInsecureAuthFlags(cfg *Config) {
+	onRender := envTruthy("RENDER", false)
+	where := ""
+	if onRender {
+		where = " (running on Render — this looks like PRODUCTION)"
+	}
+	if cfg.EnableDriverIDHeader {
+		log.Printf("SECURITY WARNING%s: ENABLE_DRIVER_ID_HEADER is ON. X-Driver-Id lets anyone impersonate a driver by guessing a small sequential id. Local/dev only — unset it in production.", where)
+	}
+	if cfg.DriverAuthDebug {
+		log.Printf("SECURITY WARNING%s: DRIVER_AUTH_DEBUG is ON. It enables query-string credentials (driver_id / init_data) on WebSocket routes. Local/dev only — unset it in production.", where)
+	}
+	if cfg.RiderJWTSecret == "" {
+		log.Printf("SECURITY WARNING%s: RIDER_JWT_SECRET is not set; rider access JWTs are signed with a key derived from RIDER_BOT_TOKEN. Set RIDER_JWT_SECRET (>= %d bytes, e.g. openssl rand -hex 32). Switching invalidates outstanding access tokens; apps recover via refresh.", where, MinRiderJWTSecretLen)
+	}
 }

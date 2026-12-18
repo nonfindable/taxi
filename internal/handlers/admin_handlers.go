@@ -188,6 +188,7 @@ func (h *AdminHandlers) NearestRequestsForDriver(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "driver not found"})
 			return
 		}
+		log.Printf("admin_http: failed to load driver location: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load driver location"})
 		return
 	}
@@ -205,6 +206,7 @@ func (h *AdminHandlers) NearestRequestsForDriver(c *gin.Context) {
 		  AND (r.assigned_driver_user_id IS NULL OR r.assigned_driver_user_id = 0)
 		  AND r.pickup_lat IS NOT NULL AND r.pickup_lng IS NOT NULL`)
 	if err != nil {
+		log.Printf("admin_http: failed to list ride requests: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list ride requests"})
 		return
 	}
@@ -219,6 +221,7 @@ func (h *AdminHandlers) NearestRequestsForDriver(c *gin.Context) {
 			riderPhone string
 		)
 		if err := rows.Scan(&reqID, &pLat, &pLng, &expiresAt, &riderPhone); err != nil {
+			log.Printf("admin_http: failed to read ride requests: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read ride requests"})
 			return
 		}
@@ -233,6 +236,7 @@ func (h *AdminHandlers) NearestRequestsForDriver(c *gin.Context) {
 		})
 	}
 	if err := rows.Err(); err != nil {
+		log.Printf("admin_http: failed to list ride requests: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list ride requests"})
 		return
 	}
@@ -247,6 +251,7 @@ func (h *AdminHandlers) ListRiders(c *gin.Context) {
 	ctx := c.Request.Context()
 	riders, err := h.svc.ListRiders(ctx)
 	if err != nil {
+		log.Printf("admin_http: failed to list riders: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list riders"})
 		return
 	}
@@ -258,6 +263,7 @@ func (h *AdminHandlers) ListDrivers(c *gin.Context) {
 	ctx := c.Request.Context()
 	drivers, err := h.svc.ListDrivers(ctx)
 	if err != nil {
+		log.Printf("admin_http: failed to list drivers: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list drivers"})
 		return
 	}
@@ -269,6 +275,7 @@ func (h *AdminHandlers) ListDriversForMap(c *gin.Context) {
 	ctx := c.Request.Context()
 	drivers, err := h.svc.ListActiveDriversForMap(ctx)
 	if err != nil {
+		log.Printf("admin_http: failed to list drivers for map: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list drivers for map"})
 		return
 	}
@@ -280,6 +287,7 @@ func (h *AdminHandlers) ListRideRequestsForMap(c *gin.Context) {
 	ctx := c.Request.Context()
 	requests, err := h.svc.ListActiveRideRequestsForMap(ctx)
 	if err != nil {
+		log.Printf("admin_http: failed to list ride requests for map: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list ride requests for map"})
 		return
 	}
@@ -289,6 +297,17 @@ func (h *AdminHandlers) ListRideRequestsForMap(c *gin.Context) {
 type addBalanceRequest struct {
 	Amount int64  `json:"amount"` // in smallest currency units (e.g. so'm)
 	Note   string `json:"note"`
+	// RequestID is an optional client idempotency key (alternative to the Idempotency-Key header).
+	RequestID string `json:"request_id"`
+}
+
+// maxIdempotencyKeyLen bounds the client-supplied key stored as driver_ledger.reference_id.
+const maxIdempotencyKeyLen = 128
+
+// adminAudit logs a money/verification action performed through the admin API. The API is protected by a
+// single shared token, so the remote IP is the only actor attribution available.
+func adminAudit(c *gin.Context, action string, driverID int64, format string, args ...interface{}) {
+	log.Printf("admin_audit: action=%s driver_id=%d remote_ip=%s "+format, append([]interface{}{action, driverID, c.ClientIP()}, args...)...)
 }
 
 type adjustBalanceRequest struct {
@@ -330,9 +349,28 @@ func (h *AdminHandlers) VerifyDriver(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "status must be approved or rejected"})
 		return
 	}
-	if _, err := h.svc.SetDriverVerification(c.Request.Context(), driverID, req.Status); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update verification"})
+	ctx := c.Request.Context()
+	telegramID, err := h.svc.SetDriverVerification(ctx, driverID, req.Status)
+	if err != nil {
+		var notPending *services.DriverNotPendingError
+		switch {
+		case errors.As(err, &notPending):
+			adminAudit(c, "verify_driver_conflict", driverID, "status=%s current=%q", req.Status, notPending.CurrentStatus)
+			c.JSON(http.StatusConflict, gin.H{"error": "driver verification is not pending", "verification_status": notPending.CurrentStatus})
+		case errors.Is(err, sql.ErrNoRows):
+			c.JSON(http.StatusNotFound, gin.H{"error": "driver not found"})
+		default:
+			log.Printf("admin_verify_driver: driver_id=%d status=%s err=%v", driverID, req.Status, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update verification"})
+		}
 		return
+	}
+	adminAudit(c, "verify_driver", driverID, "status=%s", req.Status)
+	// Approval message is sent by RunDriverApprovalNotifier (single sender); rejection is notified here.
+	if req.Status == "rejected" && h.driverBot != nil && telegramID != 0 {
+		if _, err := h.driverBot.Send(tgbotapi.NewMessage(telegramID, "❌ Ҳужжатларингиз тасдиқланмади.\nИлтимос, аниқроқ расм юборинг.")); err != nil {
+			log.Printf("admin_verify_driver: notify rejected driver_id=%d err=%v", driverID, err)
+		}
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -353,6 +391,7 @@ func (h *AdminHandlers) ListDriverLedger(c *gin.Context) {
 	}
 	rows, err := h.svc.ListDriverLedger(c.Request.Context(), driverID, limit)
 	if err != nil {
+		log.Printf("admin_ledger: driver_id=%d err=%v", driverID, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list ledger"})
 		return
 	}
@@ -376,10 +415,26 @@ func (h *AdminHandlers) AddBalance(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "amount must be > 0"})
 		return
 	}
-	if err := h.svc.AddDriverBalance(c.Request.Context(), driverID, req.Amount, req.Note); err != nil {
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if key == "" {
+		key = strings.TrimSpace(req.RequestID)
+	}
+	if len(key) > maxIdempotencyKeyLen {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "idempotency key too long"})
+		return
+	}
+	if err := h.svc.AddDriverBalanceIdempotent(c.Request.Context(), driverID, req.Amount, req.Note, key); err != nil {
+		if errors.Is(err, services.ErrDuplicateTopUp) {
+			// Replay of an already-applied top-up: answer exactly like the original success.
+			adminAudit(c, "add_balance_duplicate", driverID, "amount=%d idempotency_key=%q", req.Amount, key)
+			c.Status(http.StatusNoContent)
+			return
+		}
+		log.Printf("admin_add_balance: driver_id=%d amount=%d err=%v", driverID, req.Amount, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add balance"})
 		return
 	}
+	adminAudit(c, "add_balance", driverID, "amount=%d idempotency_key=%q note=%q", req.Amount, key, req.Note)
 	c.Status(http.StatusNoContent)
 }
 
@@ -412,9 +467,16 @@ func (h *AdminHandlers) AdjustBalance(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "driver not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		var inErr *services.AdminInputError
+		if errors.As(err, &inErr) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": inErr.Msg})
+			return
+		}
+		log.Printf("admin_adjust_balance: driver_id=%d amount=%d err=%v", driverID, req.Amount, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to adjust balance"})
 		return
 	}
+	adminAudit(c, "adjust_balance", driverID, "delta=%d admin_id=%d reason=%q", req.Amount, req.AdminID, req.Reason)
 	c.JSON(http.StatusOK, gin.H{
 		"success":           true,
 		"driver_id":         driverID,
@@ -507,9 +569,15 @@ func (h *AdminHandlers) DeductBalance(c *gin.Context) {
 			return
 		}
 		log.Printf("admin_deduct_balance: service error driver_id=%d amount=%d reason=%q err=%v", driverID, req.Amount, req.Reason, err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		var inErr *services.AdminInputError
+		if errors.As(err, &inErr) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": inErr.Msg})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to deduct balance"})
 		return
 	}
+	adminAudit(c, "deduct_balance", driverID, "requested=%d deducted=%d reason=%q", req.Amount, deducted, req.Reason)
 
 	// Notify driver via Telegram after successful deduction (best-effort; does not affect response).
 	if h.driverBot != nil && deducted > 0 && h.db != nil {
@@ -549,6 +617,7 @@ func (h *AdminHandlers) ListPayments(c *gin.Context) {
 	}
 	payments, err := h.svc.ListPayments(c.Request.Context(), driverIDPtr)
 	if err != nil {
+		log.Printf("admin_http: failed to list payments: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list payments"})
 		return
 	}
@@ -559,6 +628,7 @@ func (h *AdminHandlers) ListPayments(c *gin.Context) {
 func (h *AdminHandlers) Dashboard(c *gin.Context) {
 	summary, err := h.svc.GetDashboard(c.Request.Context())
 	if err != nil {
+		log.Printf("admin_http: failed to load dashboard: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load dashboard"})
 		return
 	}

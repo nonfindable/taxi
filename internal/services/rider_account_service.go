@@ -28,8 +28,9 @@ var ErrRiderAccountActiveTrip = errors.New("rider_account: active trip in progre
 //     recognizing the person).
 //   - rider_login_codes for the phone are deleted (they key on the phone).
 //   - rider_app_notifications for the user are deleted.
-//   - every rider auth session is revoked — all devices are logged out and the
-//     presented bearer stops working the moment this returns.
+//   - every rider auth session is revoked and users.rider_token_version is
+//     bumped — all devices are logged out, outstanding access tokens and live
+//     trip WebSockets stop working the moment this returns.
 //   - any still-PENDING ride request is cancelled so it cannot dispatch to a
 //     driver after the account is gone.
 //
@@ -99,11 +100,17 @@ func (s *RiderAuthService) DeleteAccount(ctx context.Context, userID int64) erro
 		UPDATE rider_auth_sessions SET revoked = 1 WHERE user_id = ?1 AND revoked = 0`, userID); err != nil {
 		return ErrRiderAuthInternal
 	}
+	// Invalidate every outstanding access token too (not just refresh tokens).
+	if err := bumpRiderTokenVersion(ctx, tx, userID); err != nil {
+		return ErrRiderAuthInternal
+	}
 
 	if err := tx.Commit(); err != nil {
 		return ErrRiderAuthInternal
 	}
 	// user id only — the whole point is that nothing identifying remains.
 	log.Printf("rider_account: deleted user_id=%d", userID)
+	// Close live trip sockets and drop pending WS tickets.
+	s.notifySessionsRevoked(userID)
 	return nil
 }

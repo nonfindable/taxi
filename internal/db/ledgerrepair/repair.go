@@ -136,14 +136,46 @@ func Ensure(ctx context.Context, db *sql.DB) error {
 
 	backup := fmt.Sprintf("driver_ledger_legacy_%s", time.Now().UTC().Format("20060102_150405"))
 	log.Printf("ledgerrepair: driver_ledger has no driver key column; renaming to %s and creating canonical table", backup)
-	if _, err := db.ExecContext(ctx, "ALTER TABLE driver_ledger RENAME TO "+backup); err != nil {
-		log.Printf("ledgerrepair: rename to backup failed (%v); dropping driver_ledger", err)
-		if _, err2 := db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_driver_ledger_driver_created`); err2 != nil {
-			return fmt.Errorf("ledgerrepair: drop index: %w", err2)
+	// One transaction (SQLite DDL is transactional): either the old table is kept as the backup AND the
+	// canonical table exists, or nothing changed. The ledger is never dropped: if the rename fails, fail
+	// startup and leave the data for manual inspection.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("ledgerrepair: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "ALTER TABLE driver_ledger RENAME TO "+backup); err != nil {
+		return fmt.Errorf("ledgerrepair: rename driver_ledger to backup %s failed (ledger left untouched): %w", backup, err)
+	}
+	// Indexes follow a renamed table but keep their names; drop the backup's idx_driver_ledger_* indexes
+	// (dropping an index loses no data) so the canonical CREATE INDEX IF NOT EXISTS is not a no-op.
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?1 AND name LIKE 'idx_driver_ledger%'`, backup)
+	if err != nil {
+		return fmt.Errorf("ledgerrepair: list backup indexes: %w", err)
+	}
+	var idx []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
 		}
-		if _, err2 := db.ExecContext(ctx, `DROP TABLE driver_ledger`); err2 != nil {
-			return fmt.Errorf("ledgerrepair: drop driver_ledger: %w", err2)
+		idx = append(idx, name)
+	}
+	rows.Close()
+	for _, name := range idx {
+		if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS "`+name+`"`); err != nil {
+			return fmt.Errorf("ledgerrepair: drop backup index %s: %w", name, err)
 		}
 	}
-	return createCanonicalDriverLedger(ctx, db)
+	if _, err := tx.ExecContext(ctx, createDriverLedgerSQL); err != nil {
+		return fmt.Errorf("ledgerrepair: create driver_ledger: %w", err)
+	}
+	// Fresh empty table: the indexes cannot fail on duplicates here, so any error is real.
+	for _, q := range []string{createDriverLedgerIndexSQL, driverRefTypeIDUniqueIndexSQL, first3TripPromoUniqueIndexSQL, referralRewardUniqueIndexSQL} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("ledgerrepair: create driver_ledger index: %w", err)
+		}
+	}
+	return tx.Commit()
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"taxi-mvp/internal/auth"
 	"taxi-mvp/internal/services"
 )
 
@@ -101,6 +102,14 @@ func riderAuthRequestCode(svc *services.RiderAuthService) gin.HandlerFunc {
 				"Telefon raqami noto‘g‘ri. Iltimos, +998XXXXXXXXX ko‘rinishida kiriting.")
 			return
 		}
+		// Per-IP budget (phone enumeration / SMS-bombing via many numbers). The
+		// per-phone cooldown and hourly cap live in the service. Refusals reuse the
+		// documented code_recently_sent shape so the app shows its countdown.
+		if ok, retry := auth.LoginRequestCodeIPLimiter.Allow(c.ClientIP()); !ok {
+			log.Printf("rider_auth http=request-code status=rejected reason=ip_rate_limited")
+			mapRiderAuthError(c, &services.RiderAuthCodeRecentError{RetryAfter: retry})
+			return
+		}
 		_, err := svc.RequestCode(c.Request.Context(), body.Phone)
 		if err == nil {
 			c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -121,6 +130,24 @@ func riderAuthVerifyCode(svc *services.RiderAuthService) gin.HandlerFunc {
 			writeRiderAuthError(c, http.StatusBadRequest, "invalid_body",
 				"Yuborilgan ma‘lumot noto‘g‘ri.")
 			return
+		}
+		// Per-IP and per-phone verify budgets on top of the per-code 5-attempt
+		// lockout. Refusals use the documented 400 too_many_attempts (app contract,
+		// docs/RIDER_CLIENT.md §2) plus a Retry-After header.
+		phoneKey := strings.TrimSpace(body.Phone)
+		if p, ok := services.NormalizeUzbekPhone(body.Phone); ok {
+			phoneKey = p
+		}
+		for _, lim := range []struct {
+			l   *auth.RateLimiter
+			key string
+		}{{auth.LoginVerifyIPLimiter, c.ClientIP()}, {auth.LoginVerifyPhoneLimiter, "phone:" + strings.TrimPrefix(phoneKey, "+")}} {
+			if ok, retry := lim.l.Allow(lim.key); !ok {
+				log.Printf("rider_auth http=verify-code status=rejected reason=rate_limited")
+				auth.SetRetryAfter(c, retry)
+				mapRiderAuthError(c, services.ErrRiderAuthTooManyAttempts)
+				return
+			}
 		}
 		tokens, err := svc.VerifyCode(c.Request.Context(), body.Phone, body.Code)
 		if err == nil {

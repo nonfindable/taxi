@@ -19,10 +19,12 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"taxi-mvp/internal/accounting"
+	"taxi-mvp/internal/bot/updq"
 	"taxi-mvp/internal/config"
 	"taxi-mvp/internal/domain"
 	"taxi-mvp/internal/driverloc"
 	"taxi-mvp/internal/legal"
+	"taxi-mvp/internal/safe"
 	"taxi-mvp/internal/services"
 	"taxi-mvp/internal/utils"
 )
@@ -423,6 +425,14 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 	u.Timeout = 60
 	u.AllowedUpdates = []string{"message", "edited_message", "callback_query"}
 	updates := bot.GetUpdatesChan(u)
+	defer bot.StopReceivingUpdates()
+
+	// Per-chat ordered workers: one driver's slow handler (document download, admin packet,
+	// Telegram send waiting out a timeout) must not stall every other driver's accept/live location.
+	disp := updq.New("driver_bot_update", driverBotWorkers, driverBotQueueSize, func(update tgbotapi.Update) {
+		handleUpdate(bot, db, cfg, matchService, assignmentService, tripService, update)
+	})
+	defer disp.Close()
 
 	for {
 		select {
@@ -432,10 +442,17 @@ func Run(ctx context.Context, cfg *config.Config, db *sql.DB, bot *tgbotapi.BotA
 			if !ok {
 				return nil
 			}
-			handleUpdate(bot, db, cfg, matchService, assignmentService, tripService, update)
+			if !disp.Dispatch(ctx, update) {
+				return nil
+			}
 		}
 	}
 }
+
+const (
+	driverBotWorkers   = 16
+	driverBotQueueSize = 64
+)
 
 // driverKeyboardApprovedMain is the main reply keyboard for approved drivers: «Jonli lokatsiyani ulashish»
 // opens only the instructional guide (plain text button); online/offline still follow Telegram live share.
@@ -1054,7 +1071,73 @@ func handleApplicationPhoto(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config
 	return true
 }
 
-func sendAdminApprovalRequest(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, userID int64, telegramID int64) {
+// maxTelegramFileBytes caps a document photo downloaded for the admin packet (Telegram bot downloads are
+// limited to 20MB anyway); an unbounded ReadAll would let one response exhaust memory.
+const maxTelegramFileBytes = 20 << 20
+
+var (
+	adminBotMu  sync.Mutex
+	adminBotAPI *tgbotapi.BotAPI
+
+	// approvalPacketsInFlight holds driver user ids whose admin packet is being sent, so two quick
+	// triggers cannot both pass the application_admin_sent check and send the packet twice.
+	approvalPacketsInFlight sync.Map
+)
+
+// adminBotForPackets returns a cached admin bot client (created once, with an HTTP timeout) used to send
+// approval packets. Creating a fresh tgbotapi.NewBotAPI per application costs a getMe round trip and
+// uses the default HTTP client, which has no timeout.
+func adminBotForPackets(token string) (*tgbotapi.BotAPI, error) {
+	adminBotMu.Lock()
+	defer adminBotMu.Unlock()
+	if adminBotAPI != nil && adminBotAPI.Token == token {
+		return adminBotAPI, nil
+	}
+	b, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, &http.Client{Timeout: 60 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	adminBotAPI = b
+	return b, nil
+}
+
+// downloadTelegramFile fetches a Telegram file URL with a timeout and a size cap.
+func downloadTelegramFile(url string) ([]byte, error) {
+	resp, err := fileDownloadClient.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("telegram file download: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTelegramFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxTelegramFileBytes {
+		return nil, fmt.Errorf("telegram file larger than %d bytes", maxTelegramFileBytes)
+	}
+	return data, nil
+}
+
+// sendAdminApprovalRequest sends the driver's application packet (text, document photos, approve/reject
+// buttons) to the admin in the background: downloading and re-uploading two photos takes seconds and
+// must not hold up this driver's update worker.
+func sendAdminApprovalRequest(_ context.Context, bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, userID int64, telegramID int64) {
+	if _, busy := approvalPacketsInFlight.LoadOrStore(userID, struct{}{}); busy {
+		log.Printf("driver: admin application packet already in flight user_id=%d", userID)
+		return
+	}
+	safe.Go("driver_admin_approval_packet", func() {
+		defer approvalPacketsInFlight.Delete(userID)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		sendAdminApprovalPacket(ctx, bot, db, cfg, userID, telegramID)
+	})
+}
+
+func sendAdminApprovalPacket(ctx context.Context, bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, userID int64, telegramID int64) {
 	var alreadySent int
 	_ = db.QueryRowContext(ctx, `SELECT COALESCE(application_admin_sent, 0) FROM drivers WHERE user_id = ?1`, userID).Scan(&alreadySent)
 	if alreadySent != 0 {
@@ -1078,7 +1161,7 @@ func sendAdminApprovalRequest(ctx context.Context, bot *tgbotapi.BotAPI, db *sql
 		fullName, phone.String, carModel.String, color.String, plateNumber.String, telegramID,
 	)
 	adminChatID := cfg.AdminID
-	adminBot, err := tgbotapi.NewBotAPI(cfg.AdminBotToken)
+	adminBot, err := adminBotForPackets(cfg.AdminBotToken)
 	if err != nil {
 		log.Printf("driver: create admin bot for approval user_id=%d: %v", userID, err)
 		return
@@ -1100,20 +1183,14 @@ func sendAdminApprovalRequest(ctx context.Context, bot *tgbotapi.BotAPI, db *sql
 				log.Printf("driver: getFile license error user_id=%d: %v", userID, err)
 			} else if f.FilePath != "" {
 				url := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", cfg.DriverBotToken, f.FilePath)
-				if resp, err := fileDownloadClient.Get(url); err != nil {
+				if data, err := downloadTelegramFile(url); err != nil {
 					log.Printf("driver: download license photo error user_id=%d: %v", userID, err)
 				} else {
-					defer resp.Body.Close()
-					data, err := io.ReadAll(resp.Body)
-					if err != nil {
-						log.Printf("driver: read license photo error user_id=%d: %v", userID, err)
+					photo := tgbotapi.NewPhoto(adminChatID, tgbotapi.FileBytes{Name: "license.jpg", Bytes: data})
+					if _, err := adminBot.Send(photo); err != nil {
+						log.Printf("driver: admin license photo send error user_id=%d: %v", userID, err)
 					} else {
-						photo := tgbotapi.NewPhoto(adminChatID, tgbotapi.FileBytes{Name: "license.jpg", Bytes: data})
-						if _, err := adminBot.Send(photo); err != nil {
-							log.Printf("driver: admin license photo send error user_id=%d: %v", userID, err)
-						} else {
-							log.Printf("driver: admin license photo sent user_id=%d", userID)
-						}
+						log.Printf("driver: admin license photo sent user_id=%d", userID)
 					}
 				}
 			}
@@ -1126,20 +1203,14 @@ func sendAdminApprovalRequest(ctx context.Context, bot *tgbotapi.BotAPI, db *sql
 				log.Printf("driver: getFile vehicle doc error user_id=%d: %v", userID, err)
 			} else if f.FilePath != "" {
 				url := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", cfg.DriverBotToken, f.FilePath)
-				if resp, err := fileDownloadClient.Get(url); err != nil {
+				if data, err := downloadTelegramFile(url); err != nil {
 					log.Printf("driver: download vehicle doc photo error user_id=%d: %v", userID, err)
 				} else {
-					defer resp.Body.Close()
-					data, err := io.ReadAll(resp.Body)
-					if err != nil {
-						log.Printf("driver: read vehicle doc photo error user_id=%d: %v", userID, err)
+					photo := tgbotapi.NewPhoto(adminChatID, tgbotapi.FileBytes{Name: "vehicle_doc.jpg", Bytes: data})
+					if _, err := adminBot.Send(photo); err != nil {
+						log.Printf("driver: admin vehicle doc photo send error user_id=%d: %v", userID, err)
 					} else {
-						photo := tgbotapi.NewPhoto(adminChatID, tgbotapi.FileBytes{Name: "vehicle_doc.jpg", Bytes: data})
-						if _, err := adminBot.Send(photo); err != nil {
-							log.Printf("driver: admin vehicle doc photo send error user_id=%d: %v", userID, err)
-						} else {
-							log.Printf("driver: admin vehicle doc photo sent user_id=%d", userID)
-						}
+						log.Printf("driver: admin vehicle doc photo sent user_id=%d", userID)
 					}
 				}
 			}
@@ -1612,8 +1683,10 @@ func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Conf
 			UPDATE drivers SET last_lat = ?1, last_lng = ?2, last_seen_at = ?3, grid_id = ?4, last_live_location_at = ?5, live_location_active = 1 WHERE user_id = ?6`,
 			lat, lng, nowStr, gridID, nowStr, userID)
 	} else {
-		// Still extend live window so 90s eligibility is maintained
-		_, _ = db.ExecContext(ctx, `UPDATE drivers SET live_location_active = 1, last_live_location_at = ?1 WHERE user_id = ?2`, nowStr, userID)
+		// Out-of-order edit: the stored last_live_location_at is already at least as new, so the
+		// live window is current. Only keep the session flag; writing this older timestamp would
+		// move last_live_location_at backwards and could make an active driver look offline.
+		_, _ = db.ExecContext(ctx, `UPDATE drivers SET live_location_active = 1 WHERE user_id = ?1`, userID)
 	}
 	// Update pinned panel when live session starts (no extra chat spam; card shows online).
 	if !wasLiveActive {
@@ -1629,7 +1702,8 @@ func handleLiveLocationUpdate(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Conf
 		userID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&activeTripID, &activeTripStatus); err == nil && activeTripID != "" {
 		if activeTripStatus == domain.TripStatusStarted {
 			if tripService != nil {
-				_, _, _ = tripService.AddPoint(ctx, activeTripID, userID, lat, lng, time.Now())
+				// Telegram source + reported accuracy so imprecise fixes go through the same filter as app pings.
+				_, _, _ = tripService.AddPointFromSource(ctx, activeTripID, userID, lat, lng, time.Now(), services.TripPointSourceTelegram, loc.HorizontalAccuracy)
 				log.Printf("driver: live_location trip_point user_id=%d trip_id=%s lat=%.6f lng=%.6f", userID, activeTripID, lat, lng)
 			}
 			return
@@ -1830,60 +1904,30 @@ func handleCallback(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchS
 		if err != nil || driverUserID <= 0 {
 			return
 		}
+		// Legacy path: approval buttons are now sent via the admin bot, but old packets may still carry
+		// buttons handled here. Same shared implementation and pending guard as the admin bot / HTTP API;
+		// the approval message itself is sent only by RunDriverApprovalNotifier.
 		ctx := context.Background()
+		status := "approved"
+		if strings.HasPrefix(data, "reject_driver_") {
+			status = "rejected"
+		}
+		driverTgID, err := services.ApplyDriverVerification(ctx, db, driverUserID, status)
+		var notPending *services.DriverNotPendingError
 		switch {
-		case strings.HasPrefix(data, "approve_driver_"):
-			var status string
-			var notified int
-			if err := db.QueryRowContext(ctx, `SELECT COALESCE(verification_status, ''), COALESCE(approval_notified, 0) FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&status, &notified); err != nil {
-				log.Printf("driver: load driver status for approve user_id=%d: %v", driverUserID, err)
-				return
-			}
-			if status == "approved" {
-				// Already approved; do not send duplicate notification.
-				return
-			}
-			if _, err := db.ExecContext(ctx, `UPDATE drivers SET verification_status = 'approved' WHERE user_id = ?1`, driverUserID); err != nil {
-				log.Printf("driver: approve driver update error user_id=%d: %v", driverUserID, err)
-				return
-			}
-			// Promote to role='driver' at approval (the /start upsert no longer does
-			// it); RequireDriverAuth reads users.role, so an approved driver stuck on
-			// 'rider' would be refused every driver route.
-			if _, err := db.ExecContext(ctx, `UPDATE users SET role = 'driver' WHERE id = ?1`, driverUserID); err != nil {
-				log.Printf("driver: set driver role user_id=%d: %v", driverUserID, err)
-			}
-			// Startup promotional platform credit (not withdrawable cash); ledger PROMO_GRANTED.
-			if err := accounting.TryGrantSignupPromoOnce(ctx, db, driverUserID); err != nil {
-				log.Printf("driver: signup promo grant user_id=%d: %v", driverUserID, err)
-			}
+		case errors.As(err, &notPending):
+			log.Printf("driver: %s ignored, verification not pending user_id=%d current=%q", status, driverUserID, notPending.CurrentStatus)
+			send(bot, chatID, fmt.Sprintf("ℹ️ Ариза энди кутилмоқда эмас (user_id=%d, ҳолат: %s).", driverUserID, notPending.CurrentStatus))
+		case err != nil:
+			log.Printf("driver: %s driver error user_id=%d: %v", status, driverUserID, err)
+		case status == "approved":
 			log.Printf("driver: driver approved by admin user_id=%d", driverUserID)
-			if notified != 0 {
-				// Approval already notified via some other path.
-				return
-			}
-			var driverTgID int64
-			if err := db.QueryRowContext(ctx, `SELECT telegram_id FROM users WHERE id = ?1`, driverUserID).Scan(&driverTgID); err != nil || driverTgID == 0 {
-				return
-			}
-			msg := tgbotapi.NewMessage(driverTgID, "🎉 Профилингиз тасдиқланди.\n\nБуюртмалар олиш учун Telegramда жонли локацияни уланг — бошқа «онлайн» тугмаси йўқ; улашганингизгача сиз офлайн.")
-			if _, err := bot.Send(msg); err != nil {
-				log.Printf("driver: notify approved driver send error user_id=%d: %v", driverUserID, err)
-				return
-			}
-			sendWelcomeBonusMessageIfNeeded(bot, db, driverTgID, driverUserID)
-			_, _ = db.ExecContext(ctx, `UPDATE drivers SET approval_notified = 1 WHERE user_id = ?1`, driverUserID)
-		case strings.HasPrefix(data, "reject_driver_"):
-			if _, err := db.ExecContext(ctx, `UPDATE drivers SET verification_status = 'rejected', license_photo_file_id = NULL, vehicle_doc_file_id = NULL, application_step = 'license_photo', application_admin_sent = 0 WHERE user_id = ?1 AND verification_status != 'approved'`, driverUserID); err != nil {
-				log.Printf("driver: reject driver update error user_id=%d: %v", driverUserID, err)
-			} else {
-				log.Printf("driver: driver rejected by admin user_id=%d", driverUserID)
-				var driverTgID int64
-				if err := db.QueryRowContext(ctx, `SELECT telegram_id FROM users WHERE id = ?1`, driverUserID).Scan(&driverTgID); err == nil && driverTgID != 0 {
-					msg := tgbotapi.NewMessage(driverTgID, "❌ Ҳужжатларингиз тасдиқланмади.\nИлтимос, аниқроқ расм юборинг.")
-					if _, err := bot.Send(msg); err != nil {
-						log.Printf("driver: notify rejected driver send error user_id=%d: %v", driverUserID, err)
-					}
+		default:
+			log.Printf("driver: driver rejected by admin user_id=%d", driverUserID)
+			if driverTgID != 0 {
+				msg := tgbotapi.NewMessage(driverTgID, "❌ Ҳужжатларингиз тасдиқланмади.\nИлтимос, аниқроқ расм юборинг.")
+				if _, err := bot.Send(msg); err != nil {
+					log.Printf("driver: notify rejected driver send error user_id=%d: %v", driverUserID, err)
 				}
 			}
 		}

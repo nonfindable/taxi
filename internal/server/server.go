@@ -61,6 +61,9 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	// (e.g. Telegram init_data on websocket requests), causing large stdout/stderr.
 	r.Use(gin.Recovery())
 	r.Use(corsMiddleware())
+	// Bound request bodies: every API here takes small JSON. Without a cap a
+	// single client can stream an arbitrarily large body into the JSON decoder.
+	r.Use(requestBodyLimit())
 	r.Use(func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
@@ -99,6 +102,15 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	// Native driver login: phone + OTP via existing Telegram driver bot (no Telegram init_data).
 	r.POST("/auth/request-code", handlers.DriverAuthRequestCode(db, driverBot))
 	r.POST("/auth/verify-code", handlers.DriverAuthVerifyCode(db, driverTokens))
+
+	// Rider access JWT key: RIDER_JWT_SECRET when configured (validated in
+	// config.Load), else the legacy key derived from RIDER_BOT_TOKEN (config.Load
+	// logs a loud warning).
+	if riderAuthSvc != nil && cfg.RiderJWTSecret != "" {
+		if err := riderAuthSvc.SetJWTSecret(cfg.RiderJWTSecret); err != nil {
+			log.Printf("SECURITY ERROR: RIDER_JWT_SECRET rejected (%v); keeping legacy rider JWT key", err)
+		}
+	}
 
 	// Native rider login (Flutter rider app): phone + OTP via existing Telegram
 	// rider bot. Issues access_token + refresh_token + expires_in. The four
@@ -157,6 +169,16 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	driverTokens.OnSessionsRevoked = func(userID int64) {
 		dispatchHub.NotifySessionRevoked(userID)
 		hub.NotifySessionRevoked(userID) // nil-safe
+	}
+
+	// Rider logout / account deletion: close the rider's live trip sockets and
+	// drop outstanding one-time WS tickets (access tokens are already invalid via
+	// users.rider_token_version).
+	if riderAuthSvc != nil {
+		riderAuthSvc.SetOnSessionsRevoked(func(userID int64) {
+			hub.NotifySessionRevoked(userID)  // nil-safe
+			riderWSTickets.RevokeUser(userID) // nil-safe
+		})
 	}
 
 	if hub != nil {
@@ -219,8 +241,10 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	tripStatsRepo := repositories.NewTripStatsRepository(db)
 	adminSvc := services.NewAdminService(db, adminDriverRepo, paymentRepo, tripStatsRepo)
 	adminHandlers := handlers.NewAdminHandlers(adminSvc, matchSvc, driverBot, db)
-	adminHandlers.Register(r, cfg.AdminAPIToken)
-	handlers.RegisterAdminLegalRoutes(r, db, cfg.AdminAPIToken)
+	// Tokens shorter than auth.MinAdminAPITokenLen disable the admin API (logged).
+	adminToken := auth.EffectiveAdminAPIToken(cfg.AdminAPIToken)
+	adminHandlers.Register(r, adminToken)
+	handlers.RegisterAdminLegalRoutes(r, db, adminToken)
 	return r
 }
 
@@ -345,5 +369,36 @@ func healthHandler(db *sql.DB) gin.HandlerFunc {
 			return
 		}
 		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte("OK"))
+	}
+}
+
+// Request body caps. Every route takes small JSON (OTP, coordinates, trip ids);
+// there are no upload endpoints — driver documents/media arrive via Telegram,
+// not HTTP. Admin routes get a larger allowance for dashboard payloads.
+const (
+	maxRequestBodyBytes      int64 = 64 << 10 // 64 KiB
+	maxAdminRequestBodyBytes int64 = 1 << 20  // 1 MiB
+)
+
+// requestBodyLimit rejects declared-oversize bodies with 413 and wraps the body
+// in http.MaxBytesReader so chunked / lying Content-Length bodies fail the
+// JSON decode once they exceed the cap.
+func requestBodyLimit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body == nil || c.Request.Body == http.NoBody {
+			c.Next()
+			return
+		}
+		limit := maxRequestBodyBytes
+		p := c.Request.URL.Path
+		if strings.HasPrefix(p, "/admin") || strings.HasPrefix(p, "/api/") {
+			limit = maxAdminRequestBodyBytes
+		}
+		if c.Request.ContentLength > limit {
+			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		c.Next()
 	}
 }

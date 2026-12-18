@@ -29,10 +29,10 @@ var allowedTransitions = map[string]map[string]bool{
 		TripStatusCancelledByDriver: true,
 		TripStatusCancelledByRider:  true,
 	},
+	// A STARTED trip can only be finished. Cancelling it (by either party) would
+	// skip fare and commission settlement for a ride that is already under way.
 	TripStatusStarted: {
-		TripStatusFinished:          true,
-		TripStatusCancelledByDriver: true,
-		TripStatusCancelledByRider:  true,
+		TripStatusFinished: true,
 	},
 	// FINISHED and CANCELLED_* have no outgoing transitions
 }
