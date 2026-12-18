@@ -16,12 +16,13 @@ services:
     envVars:
       - key: RIDER_BOT_TOKEN
         sync: false
-      # Signs native rider access JWTs. >= 32 bytes (openssl rand -hex 32).
-      # Unset → legacy key derived from RIDER_BOT_TOKEN plus a startup warning.
-      # Setting or rotating it invalidates outstanding access tokens; the apps
-      # recover through /v1/rider/auth/refresh.
+      # Signs native rider access JWTs. >= 32 bytes. Render generates a random
+      # value on Blueprint sync. If unset → legacy key derived from
+      # RIDER_BOT_TOKEN plus a startup warning. Setting or rotating it
+      # invalidates outstanding access tokens; the apps recover through
+      # /v1/rider/auth/refresh.
       - key: RIDER_JWT_SECRET
-        sync: false
+        generateValue: true
       - key: DRIVER_BOT_TOKEN
         sync: false
       - key: TURSO_DATABASE_URL

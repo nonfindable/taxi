@@ -59,7 +59,9 @@ func Load() (*Config, error) {
 	pricePerKm, _ := strconv.Atoi(getEnv("PRICE_PER_KM", "1500"))
 	matchRadiusKm, _ := strconv.ParseFloat(getEnv("MATCH_RADIUS_KM", "3"), 64)
 	expandedRadiusKm, _ := strconv.ParseFloat(getEnv("EXPANDED_RADIUS_KM", "4"), 64)
-	radiusExpansionMin, _ := strconv.Atoi(getEnv("RADIUS_EXPANSION_MINUTES", "5"))
+	// 0 (the default) = auto: widen after 40% of the request TTL. An explicit value
+	// longer than that window is clamped (and logged) by AssignmentService.
+	radiusExpansionMin, _ := strconv.Atoi(getEnv("RADIUS_EXPANSION_MINUTES", "0"))
 	requestExpires, _ := strconv.Atoi(getEnv("REQUEST_EXPIRES_SECONDS", "120")) // 2 min TTL: request no longer sent after this
 	driverSeen, _ := strconv.Atoi(getEnv("DRIVER_SEEN_SECONDS", "600"))         // 10 min: orders pushed to drivers seen in last 10 min
 	startReminder, _ := strconv.Atoi(getEnv("START_REMINDER_SECONDS", "60"))
@@ -316,7 +318,10 @@ func logInsecureAuthFlags(cfg *Config) {
 		log.Printf("SECURITY WARNING%s: ENABLE_DRIVER_ID_HEADER is ON. X-Driver-Id lets anyone impersonate a driver by guessing a small sequential id. Local/dev only — unset it in production.", where)
 	}
 	if cfg.DriverAuthDebug {
-		log.Printf("SECURITY WARNING%s: DRIVER_AUTH_DEBUG is ON. It enables query-string credentials (driver_id / init_data) on WebSocket routes. Local/dev only — unset it in production.", where)
+		// Only ENABLE_DRIVER_ID_HEADER makes driver_id an accepted credential; with this flag
+		// alone, the WebSocket routes additionally accept Telegram-signed ?init_data=, which
+		// browser/Mini App sockets need because they cannot set headers. Not an impersonation risk.
+		log.Printf("auth: DRIVER_AUTH_DEBUG is on: WebSocket routes also accept Telegram-signed ?init_data= in the URL (needed by Mini App sockets); driver header-path flags are logged")
 	}
 	if cfg.RiderJWTSecret == "" {
 		log.Printf("SECURITY WARNING%s: RIDER_JWT_SECRET is not set; rider access JWTs are signed with a key derived from RIDER_BOT_TOKEN. Set RIDER_JWT_SECRET (>= %d bytes, e.g. openssl rand -hex 32). Switching invalidates outstanding access tokens; apps recover via refresh.", where, MinRiderJWTSecretLen)
