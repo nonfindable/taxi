@@ -65,6 +65,11 @@ func RiderSetDestination(db *sql.DB, cfg *config.Config, riderBot *tgbotapi.BotA
 
 		tgID, err := auth.VerifyMiniAppInitData(cfg.RiderBotToken, body.InitData)
 		if err != nil || tgID == 0 {
+			// Log only the failure reason (hash mismatch / expired / user missing) and
+			// sizes, never the init data itself, so a 401 here can be diagnosed.
+			hasHash := strings.Contains(body.InitData, "hash=")
+			log.Printf("rider_destination: invalid init_data: err=%v tg_id=%d init_data_len=%d has_hash=%v request_id=%s",
+				err, tgID, len(body.InitData), hasHash, body.RequestID)
 			c.JSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "invalid init_data"})
 			return
 		}
