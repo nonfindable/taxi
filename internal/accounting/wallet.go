@@ -58,7 +58,7 @@ func GrantCashTopUp(ctx context.Context, db *sql.DB, pay PaymentTXInserter, driv
 // GrantCashTopUpWithRef is GrantCashTopUp with an optional ledger reference (type + id). When both are
 // non-empty, the UNIQUE index idx_driver_ledger_driver_ref_type_id (migration 042) makes the top-up
 // idempotent: a replay fails the ledger insert with a unique-constraint error and the whole transaction
-// (including the balance increase) is rolled back.
+// (including the balance increase) is rolled back. Returns sql.ErrNoRows when the driver does not exist.
 func GrantCashTopUpWithRef(ctx context.Context, db *sql.DB, pay PaymentTXInserter, driverID int64, amount int64, note, refType, refID string) error {
 	if amount <= 0 {
 		return fmt.Errorf("amount must be positive")
@@ -68,10 +68,18 @@ func GrantCashTopUpWithRef(ctx context.Context, db *sql.DB, pay PaymentTXInserte
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE drivers SET cash_balance = cash_balance + ?1, balance = balance + ?1, total_paid = total_paid + ?1 WHERE user_id = ?2`,
-		amount, driverID); err != nil {
+		amount, driverID)
+	if err != nil {
 		return err
+	}
+	// Foreign keys are not enforced on Turso, so without this a mistyped driver id would record a
+	// deposit and a ledger entry that credited nobody.
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
 	}
 	noteCopy := note
 	if noteCopy == "" {

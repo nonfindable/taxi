@@ -1208,6 +1208,7 @@ func (s *MatchService) AdminSendOfferToDriver(ctx context.Context, requestID str
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrAdminOfferExists
 	}
+	ws.NotifyDispatchChangedBurst()
 	return nil
 }
 

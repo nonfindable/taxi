@@ -23,6 +23,10 @@ type Client struct {
 	HTTP      *http.Client
 }
 
+// defaultHTTPClient bounds an upload. http.DefaultClient has no timeout, and the admin bot handles
+// updates one at a time, so one stuck upload would stop the bot until a restart.
+var defaultHTTPClient = &http.Client{Timeout: 2 * time.Minute}
+
 type UploadResult struct {
 	SecureURL    string `json:"secure_url"`
 	PublicID     string `json:"public_id"`
@@ -85,7 +89,7 @@ func (c *Client) UploadBytes(ctx context.Context, resourceType, folder, filename
 
 	hc := c.HTTP
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = defaultHTTPClient
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

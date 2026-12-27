@@ -144,7 +144,7 @@ func RiderSetDestination(db *sql.DB, cfg *config.Config, riderBot *tgbotapi.BotA
 
 		// Persist destination and estimate. If schema is not migrated yet, fail fast with a clear error.
 		// Prefer update with destination_confirmed reset; fall back if column missing.
-		_, err = db.ExecContext(ctx, `
+		res, err := db.ExecContext(ctx, `
 			UPDATE ride_requests
 			SET drop_lat = ?1, drop_lng = ?2, drop_name = ?3, estimated_price = ?4, expires_at = datetime('now', ?5),
 			    destination_confirmed = 0
@@ -152,7 +152,7 @@ func RiderSetDestination(db *sql.DB, cfg *config.Config, riderBot *tgbotapi.BotA
 			  AND COALESCE(destination_confirmed, 0) = 0`,
 			body.Lat, body.Lng, body.Name, est, ttl, body.RequestID, riderUserID, domain.RequestStatusPending)
 		if err != nil && isMissingColumnErr(err) {
-			_, err = db.ExecContext(ctx, `
+			res, err = db.ExecContext(ctx, `
 				UPDATE ride_requests
 				SET drop_lat = ?1, drop_lng = ?2, drop_name = ?3, estimated_price = ?4, expires_at = datetime('now', ?5)
 				WHERE id = ?6 AND rider_user_id = ?7 AND status = ?8`,
@@ -165,6 +165,12 @@ func RiderSetDestination(db *sql.DB, cfg *config.Config, riderBot *tgbotapi.BotA
 			}
 			log.Printf("rider_destination: update request=%s err=%v", body.RequestID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "update failed"})
+			return
+		}
+		// Confirmed, cancelled or expired while the route was being priced: nothing was stored, so do not
+		// report success or prompt the rider to confirm a price that is not on the request.
+		if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
+			c.JSON(http.StatusConflict, gin.H{"ok": false, "error": "request no longer editable"})
 			return
 		}
 

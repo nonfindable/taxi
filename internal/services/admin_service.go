@@ -215,7 +215,9 @@ func (s *AdminService) AdjustDriverBalance(ctx context.Context, driverID int64, 
 	if delta == 0 || s.db == nil {
 		return 0, 0, 0, 0, adminInputErr("amount must be non-zero")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Write lock first: the new balances are absolute values computed from this read, so a trip
+	// commission or top-up committing in between would otherwise be overwritten.
+	tx, err := accounting.BeginImmediateTx(ctx, s.db, "drivers")
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -293,16 +295,19 @@ func (s *AdminService) DeductDriverCashBalance(ctx context.Context, driverID int
 	if amount <= 0 || s.db == nil {
 		return 0, 0, 0, 0, 0, false, adminInputErr("amount must be greater than zero")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Write lock first: the new balances are absolute values computed from this read, so a trip
+	// commission or top-up committing in between would otherwise be overwritten.
+	tx, err := accounting.BeginImmediateTx(ctx, s.db, "drivers")
 	if err != nil {
 		return 0, 0, 0, 0, 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var promo, cash, total int64
+	var active int
 	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(promo_balance, 0), COALESCE(cash_balance, 0), COALESCE(balance, 0)
-		FROM drivers WHERE user_id = ?1`, driverID).Scan(&promo, &cash, &total); err != nil {
+		SELECT COALESCE(promo_balance, 0), COALESCE(cash_balance, 0), COALESCE(balance, 0), COALESCE(is_active, 0)
+		FROM drivers WHERE user_id = ?1`, driverID).Scan(&promo, &cash, &total, &active); err != nil {
 		return 0, 0, 0, 0, 0, false, err
 	}
 
@@ -315,7 +320,7 @@ func (s *AdminService) DeductDriverCashBalance(ctx context.Context, driverID int
 
 	// Nothing to deduct (cash already zero) – treat as no-op success.
 	if effective == 0 {
-		return promo, cash, total, 0, 0, wasCapped, nil
+		return promo, cash, total, active, 0, wasCapped, nil
 	}
 
 	newCash := cash - effective
