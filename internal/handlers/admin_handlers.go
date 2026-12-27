@@ -54,10 +54,11 @@ func (h *AdminHandlers) Register(r *gin.Engine, adminAPIToken string) {
 		return
 	}
 	mw := auth.RequireAdminAPIToken(adminAPIToken)
-	login := auth.AdminLoginHandler()
+	requestCode, verifyCode := auth.AdminRequestCodeHandler(), auth.AdminVerifyCodeHandler()
 	for _, base := range []string{"/admin", "/api/admin", "/api/v1/admin", "/v1/admin"} {
 		// Outside the token middleware: this is how the dashboard obtains a token.
-		r.POST(base+"/auth/login", login)
+		r.POST(base+"/auth/request-code", requestCode)
+		r.POST(base+"/auth/verify-code", verifyCode)
 		g := r.Group(base, mw)
 		g.GET("/drivers", h.ListDrivers)
 		g.GET("/map/drivers", h.ListDriversForMap)

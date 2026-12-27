@@ -35,10 +35,6 @@ type Config struct {
 	AdminID                      int64  // Telegram user ID of the admin (only this user can use admin bot fare menu)
 	AdminBotToken                string // Telegram bot token for admin bot (optional; if empty, admin bot is not started)
 	AdminAPIToken                string // Required to mount /admin HTTP API; Bearer token for dashboard. If empty, admin routes are not mounted.
-	// AdminDashboardPassword (env ADMIN_DASHBOARD_PASSWORD, >= 12 chars) enables
-	// POST /admin/auth/login, which trades it for a 12h session token. Lives only
-	// on the server: the dashboard must never be built with a password or token.
-	AdminDashboardPassword string
 	// RiderJWTSecret signs native rider access JWTs (env RIDER_JWT_SECRET, >= 32 bytes).
 	// Empty → legacy key derived from RIDER_BOT_TOKEN (a loud warning is logged at startup).
 	RiderJWTSecret        string
@@ -133,7 +129,6 @@ func Load() (*Config, error) {
 		AdminID:                      getEnvInt64("ADMIN_ID", 0),
 		AdminBotToken:                getEnvFirst("ADMIN_BOT_TOKEN", "ADMIN_BOT", ""),
 		AdminAPIToken:                strings.TrimSpace(os.Getenv("ADMIN_API_TOKEN")),
-		AdminDashboardPassword:       strings.TrimSpace(os.Getenv("ADMIN_DASHBOARD_PASSWORD")),
 		RiderJWTSecret:               strings.TrimSpace(os.Getenv("RIDER_JWT_SECRET")),
 		InfiniteDriverBalance:        envTruthy("INFINITE_DRIVER_BALANCE", false),
 		CommissionPercent:            getEnvInt("COMMISSION_PERCENT", 5),

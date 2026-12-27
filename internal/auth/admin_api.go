@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"crypto/subtle"
 	"log"
 	"net/http"
@@ -31,7 +32,7 @@ func EffectiveAdminAPIToken(configured string) string {
 }
 
 // RequireAdminAPIToken requires Authorization: Bearer <token> matching the configured ADMIN_API_TOKEN,
-// or a valid dashboard session token from POST /admin/auth/login (see admin_session.go).
+// or a valid dashboard session token from POST /admin/auth/verify-code (see admin_session.go).
 // Callers must not register admin routes when token is empty. Failed attempts
 // are rate limited per client IP (AdminAuthFailureLimiter): once an IP exceeds
 // the failure budget it gets 429 without the token being compared at all.
@@ -70,11 +71,40 @@ func secureStringEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// AdminLoginHandler is POST /admin/auth/login: { "password": "..." } →
-// { "access_token", "token_type": "Bearer", "expires_in" }. Failures share the
-// per-IP AdminAuthFailureLimiter budget with bad tokens, so the password cannot
-// be brute-forced faster than the token.
-func AdminLoginHandler() gin.HandlerFunc {
+// AdminRequestCodeHandler is POST /admin/auth/request-code: sends a one-time
+// login code to the admin's Telegram via the admin bot. Body ignored.
+func AdminRequestCodeHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ip := c.ClientIP()
+		if blocked, retry := AdminAuthFailureLimiter.Blocked(ip); blocked {
+			AbortRateLimited(c, retry, gin.H{"error": "too many failed admin authentication attempts"})
+			return
+		}
+		if ok, retry := LoginRequestCodeIPLimiter.Allow("admin:" + ip); !ok {
+			AbortRateLimited(c, retry, gin.H{"error": "too many code requests"})
+			return
+		}
+		err := RequestAdminLoginCode(c.Request.Context(), ip, time.Now())
+		var cooldown *AdminCodeCooldownError
+		switch {
+		case err == nil:
+			log.Printf("admin_audit: action=dashboard_code_sent remote_ip=%s", ip)
+			c.JSON(http.StatusOK, gin.H{"ok": true, "expires_in": int(AdminLoginCodeTTL.Seconds())})
+		case errors.Is(err, ErrAdminLoginDisabled):
+			c.JSON(http.StatusNotFound, gin.H{"error": "admin dashboard login is not configured (ADMIN_BOT_TOKEN and ADMIN_ID)"})
+		case errors.As(err, &cooldown):
+			AbortRateLimited(c, cooldown.RetryAfter, gin.H{"error": "a code was just sent; wait before requesting another"})
+		default:
+			log.Printf("admin_auth: send login code: %v", err)
+			c.JSON(http.StatusBadGateway, gin.H{"error": "could not send the code via the admin bot; has the admin started the bot?"})
+		}
+	}
+}
+
+// AdminVerifyCodeHandler is POST /admin/auth/verify-code: { "code": "123456" } →
+// { "access_token", "token_type": "Bearer", "expires_in" }. Wrong codes count
+// against the per-IP AdminAuthFailureLimiter and the code's own attempt cap.
+func AdminVerifyCodeHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !AdminSessionsEnabled() {
 			c.JSON(http.StatusNotFound, gin.H{"error": "admin dashboard login is not configured"})
@@ -86,16 +116,16 @@ func AdminLoginHandler() gin.HandlerFunc {
 			return
 		}
 		var body struct {
-			Password string `json:"password"`
+			Code string `json:"code"`
 		}
 		_ = c.ShouldBindJSON(&body)
-		if !CheckAdminDashboardPassword(body.Password) {
+		now := time.Now()
+		if !VerifyAdminLoginCode(body.Code, now) {
 			AdminAuthFailureLimiter.Allow(ip)
 			log.Printf("admin_audit: action=dashboard_login_failed remote_ip=%s", ip)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "incorrect password"})
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired code"})
 			return
 		}
-		now := time.Now()
 		token, exp, ok := IssueAdminSession(now)
 		if !ok {
 			c.JSON(http.StatusNotFound, gin.H{"error": "admin dashboard login is not configured"})
