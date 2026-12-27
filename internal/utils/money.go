@@ -48,13 +48,25 @@ func FareWithStartingFee(distanceM int64, startingFee, pricePerKm int64) int64 {
 	return startingFee + FareFromMeters(distanceM, pricePerKm)
 }
 
-// CalculateFareRounded computes fare = BASE_FARE + (distance_km × PER_KM_FARE), rounded to nearest integer (0.5 rounds up).
+// CalculateFareRounded computes fare = BASE_FARE + (distance_km × PER_KM_FARE), rounded to the nearest 1000 so'm (see RoundFareSom).
 // Legacy single-tier; prefer CalculateFareTiered for admin-controlled tariff.
 func CalculateFareRounded(baseFare, perKmFare float64, distanceKm float64) int64 {
 	if distanceKm < 0 {
 		distanceKm = 0
 	}
-	return int64(math.Round(baseFare + distanceKm*perKmFare))
+	return RoundFareSom(int64(math.Round(baseFare + distanceKm*perKmFare)))
+}
+
+// FareRoundingStepSom is the step every computed fare is rounded to.
+const FareRoundingStepSom = 1000
+
+// RoundFareSom rounds a fare to the nearest 1000 so'm: a remainder below 500
+// rounds down, 500 and above rounds up (5268 -> 5000, 5500 -> 6000).
+func RoundFareSom(fare int64) int64 {
+	if fare <= 0 {
+		return 0
+	}
+	return (fare + FareRoundingStepSom/2) / FareRoundingStepSom * FareRoundingStepSom
 }
 
 // CalculateFareTiered computes fare using tiered pricing (admin-controlled):
@@ -63,7 +75,7 @@ func CalculateFareRounded(baseFare, perKmFare float64, distanceKm float64) int64
 //   - 1..2 km: distance in range * tier_1_2_km
 //   - 2+ km: distance above 2 km * tier_2_plus_km
 //
-// Returns rounded integer (0.5 rounds up).
+// Returns the fare rounded to the nearest 1000 so'm (see RoundFareSom).
 func CalculateFareTiered(baseFare, tier0_1, tier1_2, tier2Plus float64, distanceKm float64) int64 {
 	if distanceKm < 0 {
 		distanceKm = 0
@@ -76,5 +88,5 @@ func CalculateFareTiered(baseFare, tier0_1, tier1_2, tier2Plus float64, distance
 	} else {
 		sum += 1*tier0_1 + 1*tier1_2 + (distanceKm-2)*tier2Plus
 	}
-	return int64(math.Round(sum))
+	return RoundFareSom(int64(math.Round(sum)))
 }

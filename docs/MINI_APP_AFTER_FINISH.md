@@ -7,7 +7,7 @@ Your driver mini app (e.g. **https://mini-app-front-ten.vercel.app/**) must send
 - On trip finish we set only `is_active = 0` (we do **not** set `manual_offline = 1`).
 - When `POST /driver/location` is received:
   - We update `last_lat`, `last_lng`, `last_seen_at`, `grid_id`.
-  - If the driver has **no active trip** (no WAITING or STARTED) and **manual_offline = 0**, we set `is_active = 1`, run `NotifyDriverOfPendingRequests`, and send the Telegram message: **"Lokatsiya yangilandi. Sizga buyurtmalar keladi."**
+  - If the driver has **no active trip** (no WAITING, ARRIVED or STARTED) and **manual_offline = 0**, we set `is_active = 1`, run `NotifyDriverOfPendingRequests`, and send the Telegram message: **"Lokatsiya yangilandi. Sizga buyurtmalar keladi."**
 
 So as soon as the mini app sends location after finish, the driver is marked active and gets pending requests.
 
@@ -15,19 +15,19 @@ So as soon as the mini app sends location after finish, the driver is marked act
 
 When the user presses **"SAFARNI TUGATISH"**:
 
-1. Call `POST <API_BASE>/trip/finish` with body `{ "trip_id": "<trip_id>" }` and header `X-Driver-Id: <driver_id>` (same as now).
+1. Call `POST <API_BASE>/trip/finish` with body `{ "trip_id": "<trip_id>" }` and header `X-Telegram-Init-Data: <Telegram.WebApp.initData>` (`X-Driver-Id` is ignored unless `ENABLE_DRIVER_ID_HEADER=true`).
 2. **Right after** a successful response (e.g. `result === "updated"` or `ok === true`), get the current GPS position and call the location endpoint:
    - `POST <API_BASE>/driver/location`
-   - Headers: `Content-Type: application/json`, `X-Driver-Id: <driver_id>`
+   - Headers: `Content-Type: application/json`, `X-Telegram-Init-Data: <initData>`
    - Body: `{ "lat": <latitude>, "lng": <longitude>, "accuracy": <meters optional> }`
 
-Use the same `API_BASE` and same `driver_id` / `trip_id` you already use for finish (e.g. from URL params `?trip_id=...&driver_id=...`).
+Use the same `API_BASE` as for finish. The driver is identified by initData.
 
 ### Example (paste into your mini app)
 
 ```javascript
 // After POST /trip/finish succeeds (e.g. data.ok && data.result === 'updated'):
-function sendLocationAfterFinish(apiBase, driverId, onDone) {
+function sendLocationAfterFinish(apiBase, onDone) {
   if (!navigator.geolocation) {
     if (onDone) onDone(new Error('Geolocation not supported'));
     return;
@@ -38,7 +38,7 @@ function sendLocationAfterFinish(apiBase, driverId, onDone) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Driver-Id': String(driverId)
+          'X-Telegram-Init-Data': Telegram.WebApp.initData
         },
         body: JSON.stringify({
           lat: pos.coords.latitude,
@@ -62,7 +62,7 @@ function sendLocationAfterFinish(apiBase, driverId, onDone) {
 }
 
 // In your "SAFARNI TUGATISH" button handler, after finish succeeds:
-// sendLocationAfterFinish(API_BASE, driverId, function (err, data) {
+// sendLocationAfterFinish(API_BASE, function (err, data) {
 //   if (err) { /* show error */ return; }
 //   // Optionally show: "Lokatsiya yuborildi — buyurtmalar keladi."
 // });
@@ -73,9 +73,9 @@ function sendLocationAfterFinish(apiBase, driverId, onDone) {
 | Step | Who | Action |
 |------|-----|--------|
 | 1 | Mini app | User taps "SAFARNI TUGATISH" |
-| 2 | Mini app | `POST /trip/finish` with `trip_id`, `X-Driver-Id` |
+| 2 | Mini app | `POST /trip/finish` with `trip_id`, initData header |
 | 3 | Backend | Finish trip, set driver `is_active = 0` only |
-| 4 | Mini app | Get GPS → `POST /driver/location` with `lat`, `lng`, `X-Driver-Id` |
+| 4 | Mini app | Get GPS → `POST /driver/location` with `lat`, `lng`, initData header |
 | 5 | Backend | Update position, set `is_active = 1`, run dispatch, send "Lokatsiya yangilandi. Sizga buyurtmalar keladi." |
 | 6 | Driver | Receives new orders without pressing Online |
 

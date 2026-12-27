@@ -145,7 +145,7 @@ not permanently stuck offline.
 
 **Body:** none required (empty JSON `{}` is fine).
 
-**Purpose:** Clears the same dispatch flags as **Telegram live location end** (`is_active = 0`, `live_location_active = 0`, `last_live_location_at = NULL`, `manual_offline = 0`). Native/Flutter clients **must** call this when the user toggles **OFFLINE**; otherwise stopping `POST /driver/location` alone leaves the driver “online + live” in admin tools until freshness expires.
+**Purpose:** Clears the same dispatch flags as **Telegram live location end** (`is_active = 0`, `live_location_active = 0`, `last_live_location_at = NULL`) **and sets `manual_offline = 1`**, so later location pings do not put the driver back online; only `POST /driver/online` or Telegram live location does. Native/Flutter clients **must** call this when the user toggles **OFFLINE**; otherwise stopping `POST /driver/location` alone leaves the driver “online + live” in admin tools until freshness expires.
 
 **200:** `{ "ok": true }`
 

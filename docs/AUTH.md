@@ -34,16 +34,16 @@
 - `GET /driver/available-requests` — driver auth; JSON with optional `assigned_trip` and queue arrays (see README).
 - `GET /driver/trips` — driver auth; read-only JSON `{ "trips": [...] }` for finished/cancelled trips (native **Safarlar tarixi**); see `docs/DRIVER_HTTP_API_HANDOFF.md`.
 - `POST /driver/accept-request` — driver auth; body `{ "request_id" }` and/or `{ "trip_id" }` (idempotent “already assigned” when only `trip_id` matches); uses **`AssignmentService.TryAssign`** (same as driver bot).
-- `GET /ws?trip_id=...` — **initData** (header or query) **or** `X-Driver-Id` when **`ENABLE_DRIVER_ID_HEADER`** (driver on trip only); only rider or assigned driver may connect.
+- `GET /ws?trip_id=...` — **initData** in the header (the `init_data` query parameter is accepted only when `ENABLE_DRIVER_ID_HEADER` or `DRIVER_AUTH_DEBUG` is on, so browser Mini Apps must poll `GET /trip/:id`), a driver/rider **Bearer** or `?access_token=`, **or** `X-Driver-Id` when **`ENABLE_DRIVER_ID_HEADER`** (driver on trip only); only rider or assigned driver may connect.
 
 ### Standalone / Flutter driver app (additive)
 
 - **Header (exact name):** `X-Driver-Id` — digits only: either internal **`users.id`** (same as `drivers.user_id`, admin dashboard user id) **or** the driver’s **Telegram numeric user id** (`users.telegram_id`). Lookup tries internal id first, then Telegram id. **`drivers.verification_status` must be `approved`** or the API returns **403** `{"error":"driver not approved"}` (not the initData error).
 - **Env:** **`X-Driver-Id` is OFF by default.** Set **`ENABLE_DRIVER_ID_HEADER=true`** (or `1`, `yes`, `on`) to enable it for local/dev only — `internal/config/config.go` defaults it to `false`. This document previously claimed the opposite; the code is authoritative, and enabling it in production would let anyone impersonate a driver by guessing a small sequential integer. Set **`ENABLE_DRIVER_ID_HEADER=false`** (or **`0`**, **`no`**, **`off`**) on the server to require Telegram initData only. Optional **`DRIVER_AUTH_DEBUG=true`** logs `driver_header_path_enabled` and `x_driver_id_header_present` per request path only.
-- **curl (approved driver, default config):** `curl -sS -H "X-Driver-Id: YOUR_ID" "$BASE/driver/promo-program"` → **200** JSON. **Header mode disabled** (`ENABLE_DRIVER_ID_HEADER=false`) with only header → **401** `missing or invalid Telegram init data`. **Unknown id** → **401** `unknown driver id...`. **Wrong format** → **401** `invalid X-Driver-Id...`.
+- **curl (approved driver, with `ENABLE_DRIVER_ID_HEADER=true`):** `curl -sS -H "X-Driver-Id: YOUR_ID" "$BASE/driver/promo-program"` → **200** JSON. **Header mode disabled** (the default) with only header → **401** `missing or invalid Telegram init data`. **Unknown id** → **401** `unknown driver id...`. **Wrong format** → **401** `invalid X-Driver-Id...`.
 - **Telegram-only hardening:** set **`ENABLE_DRIVER_ID_HEADER=false`** so `X-Driver-Id` is ignored; Mini App / WebView must send **`X-Telegram-Init-Data`**.
-- **Security:** with header mode on (default), anyone who can guess or leak ids could impersonate a driver — use HTTPS, app attestation, network rules, monitoring, and edge rate limits where needed.
-- **`Authorization: Bearer ...`:** not validated by this backend today; allowed in CORS for forward compatibility if you add a gateway or future server support.
+- **Security:** with header mode on, anyone who can guess or leak ids could impersonate a driver — use HTTPS, app attestation, network rules, monitoring, and edge rate limits where needed.
+- **`Authorization: Bearer ...`:** on driver routes, the session token from `POST /auth/verify-code` (see DRIVER_CLIENT.md); on `/v1/rider/*`, the rider JWT; on `/admin/*`, `ADMIN_API_TOKEN`.
 - **Dispatch eligibility:** **`POST /driver/location`** (by default) updates **`last_live_location_at`** / **`live_location_active`** the same way Telegram live sharing does, so native/Mini App clients can be matched without the bot. Set **`ENABLE_DRIVER_HTTP_LIVE_LOCATION=false`** (or **`0`**, **`no`**, **`off`**) to restore **Telegram-only** live: HTTP then updates **`last_seen_at`** / grid only, not **`live_location_*`**. When HTTP live is on, if Telegram **`Send`** fails for an offer, a **`request_notifications`** row may still be written so **`GET /driver/available-requests`** works for polling clients.
 
 ## 4. Example request flow
@@ -75,7 +75,7 @@ The backend sets the driver in the auth context so trip start/location/finish/ca
 
 **WebSocket subscribe**
 
-1. Client connects to `GET /ws?trip_id=uuid` with **`X-Telegram-Init-Data`** (or `init_data=...` in query), **or** with **`X-Driver-Id`** when header mode is enabled (default; driver must be assigned to that trip).
+1. Client connects to `GET /ws?trip_id=uuid` with **`X-Telegram-Init-Data`** (`init_data=...` in the query is refused in production), a **Bearer** / `?access_token=`, **or** with **`X-Driver-Id`** when header mode is enabled (off by default; driver must be assigned to that trip).
 2. **Before upgrade**: verify initData with driver then rider token, **or** resolve driver from `X-Driver-Id`; then `AuthorizeTripAccess(user_id, trip_id, role)`.
 3. If allowed, upgrade to WebSocket and register client for that trip_id; otherwise 401/403 and connection not upgraded.
 
