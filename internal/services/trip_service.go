@@ -731,7 +731,7 @@ func (s *TripService) AddPointFromSource(ctx context.Context, tripID string, dri
 		return false, "app location preferred", nil
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := accounting.BeginImmediateTx(ctx, s.db, "trips") // read-then-write: take the write lock first
 	if err != nil {
 		return false, "", err
 	}
@@ -878,13 +878,22 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 	pointState := s.tripPointStateFor(tripID)
 	pointState.mu.Lock()
 	defer pointState.mu.Unlock()
-	defer s.forgetTripPoints(tripID)
+	// Forget the per-trip point state only once the trip is really FINISHED. On a
+	// failed finish the trip is still STARTED: dropping the state would discard
+	// the app-preferred window (Telegram points interleave again and inflate
+	// distance) and mint a second mutex while waiters still hold this one, so two
+	// AddPoint calls could run concurrently and double-count a segment.
+	committed := false
+	defer func() {
+		if committed {
+			s.forgetTripPoints(tripID)
+		}
+	}()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := accounting.BeginImmediateTx(ctx, s.db, "trips") // read-then-write: take the write lock first
 	if err != nil {
 		return nil, err
 	}
-	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
@@ -997,6 +1006,29 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 			log.Printf("trip_service: notify rider finish: %v", tripErrStr(err))
 		}
 	}
+	// After trip finish: set driver inactive unless still live (Telegram live or
+	// native app) and legally current. Runs for every driver — it used to sit
+	// inside the Telegram branch, so app-only drivers stayed is_active=1 even
+	// after their legal acceptance lapsed.
+	{
+		var liveActive int
+		var lastLiveAt sql.NullString
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(live_location_active, 0), last_live_location_at FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&liveActive, &lastLiveAt); err == nil {
+			liveRecent := false
+			if liveActive == 1 && lastLiveAt.Valid && lastLiveAt.String != "" {
+				if t, err := parseDriverLiveAtUTC(lastLiveAt.String); err == nil {
+					liveRecent = time.Since(t) <= 90*time.Second
+				}
+			}
+			legalOK := legal.NewService(s.db).DriverHasActiveLegal(ctx, driverUserID)
+			appOnline := driverReceivingOrdersViaApp(ctx, s.db, driverUserID)
+			if !legalOK || (!liveRecent && !appOnline) {
+				_, _ = s.db.ExecContext(ctx, `UPDATE drivers SET is_active = 0 WHERE user_id = ?1`, driverUserID)
+			}
+		} else {
+			_, _ = s.db.ExecContext(ctx, `UPDATE drivers SET is_active = 0 WHERE user_id = ?1`, driverUserID)
+		}
+	}
 	if driverTelegramID != 0 {
 		if !ShouldSkipDriverTripTelegramNotify(ctx, s.db, driverUserID) {
 			// Trip finish: status message + distance/fare; keyboard = live-location help only (online follows live share).
@@ -1021,24 +1053,6 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 					}
 				}
 			}
-		}
-		// After trip finish: set driver inactive only if live location is off. If live is still on, keep them online.
-		var liveActive int
-		var lastLiveAt sql.NullString
-		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(live_location_active, 0), last_live_location_at FROM drivers WHERE user_id = ?1`, driverUserID).Scan(&liveActive, &lastLiveAt); err == nil {
-			liveRecent := liveActive == 1 && lastLiveAt.Valid && lastLiveAt.String != ""
-			if t, err := time.ParseInLocation("2006-01-02 15:04:05", lastLiveAt.String, time.UTC); err == nil {
-				liveRecent = liveRecent && time.Since(t) <= 90*time.Second
-			} else {
-				liveRecent = false
-			}
-			legalOK := legal.NewService(s.db).DriverHasActiveLegal(ctx, driverUserID)
-			appOnline := driverReceivingOrdersViaApp(ctx, s.db, driverUserID)
-			if !legalOK || (!liveRecent && !appOnline) {
-				_, _ = s.db.ExecContext(ctx, `UPDATE drivers SET is_active = 0 WHERE user_id = ?1`, driverUserID)
-			}
-		} else {
-			_, _ = s.db.ExecContext(ctx, `UPDATE drivers SET is_active = 0 WHERE user_id = ?1`, driverUserID)
 		}
 		// Live-location reminder only when driver is NOT sharing live, every 3 trips, and location was not just auto-updated (e.g. mini app).
 		// Run after a short delay so mini app location update can land first; then we skip reminder if last_seen_at was recently updated.
@@ -1114,7 +1128,16 @@ func (s *TripService) CancelByDriver(ctx context.Context, tripID string, driverU
 		logger.TripEvent("trip_cancel_driver", tripID, "rejected_started", logger.TripEventAttrs(driverUserID, 0)...)
 		return nil, domain.ErrInvalidTransition
 	}
-	n, riderUserID, err := s.tripRepo.CancelByDriver(ctx, tripID, driverUserID, nil)
+	// Put the ride back in the pool rather than throwing it away. The rider did
+	// nothing wrong, and re-entering pickup, destination and estimate after a
+	// driver walks away is the worst moment in the product to be sent to the back
+	// of the queue. If it cannot be requeued, it is cancelled — in the same
+	// transaction as the trip update, so the request never stays ASSIGNED.
+	ttl := 120
+	if s.cfg != nil && s.cfg.RequestExpiresSeconds > 0 {
+		ttl = s.cfg.RequestExpiresSeconds
+	}
+	n, riderUserID, requeuedID, err := s.tripRepo.CancelByDriver(ctx, tripID, driverUserID, nil, ttl)
 	if err != nil {
 		return nil, err
 	}
@@ -1126,22 +1149,12 @@ func (s *TripService) CancelByDriver(ctx context.Context, tripID string, driverU
 		}
 		return nil, domain.ErrInvalidTransition
 	}
-	// Put the ride back in the pool rather than throwing it away. The rider did
-	// nothing wrong, and re-entering pickup, destination and estimate after a
-	// driver walks away is the worst moment in the product to be sent to the back
-	// of the queue. If it cannot be requeued, fall back to cancelling it.
-	ttl := 120
-	if s.cfg != nil && s.cfg.RequestExpiresSeconds > 0 {
-		ttl = s.cfg.RequestExpiresSeconds
-	}
-	requeuedID, requeued := s.tripRepo.RequeueParentRideRequest(ctx, tripID, ttl)
+	requeued := requeuedID != ""
 	if requeued {
 		if s.OnRequestRequeued != nil {
 			s.OnRequestRequeued(requeuedID)
 		}
 		log.Printf("trip_service: driver %d cancelled trip %s; request %s returned to dispatch", driverUserID, tripID, requeuedID)
-	} else {
-		s.tripRepo.CancelParentRideRequest(ctx, tripID)
 	}
 
 	// Record the cancellation so repeat offenders are visible. A driver cancelling
@@ -1255,4 +1268,55 @@ func (s *TripService) forgetTripSeq(tripID string) {
 	if f, ok := s.hub.(seqForgetter); ok {
 		f.ForgetTrip(tripID)
 	}
+}
+
+// AdminForceFinish finishes a STARTED trip on the driver's behalf (for example
+// their phone died mid-ride). It runs the normal FinishTrip, so fare, commission
+// and promo are settled from the distance recorded so far — exactly as if the
+// driver had pressed finish.
+func (s *TripService) AdminForceFinish(ctx context.Context, tripID string) (*TripActionResult, error) {
+	var driverUserID int64
+	if err := s.db.QueryRowContext(ctx, `SELECT driver_user_id FROM trips WHERE id = ?1`, tripID).Scan(&driverUserID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, domain.ErrTripNotFound
+		}
+		return nil, err
+	}
+	return s.FinishTrip(ctx, tripID, driverUserID)
+}
+
+// AdminCancel force-cancels a live trip with no fare (see TripRepo.AdminCancel),
+// frees the driver for dispatch and tells both apps the trip is over.
+func (s *TripService) AdminCancel(ctx context.Context, tripID, reason string) (*TripActionResult, error) {
+	current, err := s.tripRepo.GetStatus(ctx, tripID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, domain.ErrTripNotFound
+		}
+		return nil, err
+	}
+	if current == domain.TripStatusCancelled {
+		return &TripActionResult{Result: "noop", Status: current}, nil
+	}
+	if domain.IsTerminal(current) {
+		return nil, domain.ErrInvalidTransition
+	}
+	// Same per-trip lock as AddPoint/FinishTrip, so no point lands mid-cancel.
+	pointState := s.tripPointStateFor(tripID)
+	pointState.mu.Lock()
+	n, driverUserID, riderUserID, err := s.tripRepo.AdminCancel(ctx, tripID, reason)
+	pointState.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, domain.ErrInvalidTransition // changed under us (finished or cancelled)
+	}
+	s.forgetTripPoints(tripID)
+	logger.TripEvent("trip_cancel_admin", tripID, "updated", logger.TripEventAttrs(driverUserID, riderUserID)...)
+	if s.hub != nil {
+		s.hub.BroadcastToTrip(tripID, ws.Event{Type: "trip_cancelled", TripStatus: domain.TripStatusCancelled, Payload: map[string]string{"by": "admin"}})
+		s.forgetTripSeq(tripID)
+	}
+	return &TripActionResult{Result: "updated", Status: domain.TripStatusCancelled}, nil
 }

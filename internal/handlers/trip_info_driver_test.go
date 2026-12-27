@@ -155,8 +155,12 @@ func TestTripInfo_UnauthenticatedAllowed(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if raw, ok := resp["driver_id"]; !ok || string(raw) == "0" || string(raw) == "null" {
-		t.Fatalf("anonymous map client should receive driver_id; got %v", resp["driver_id"])
+	// The map still loads, but the driver's id is withheld from anonymous callers.
+	if raw, ok := resp["driver_id"]; ok && string(raw) != "0" && string(raw) != "null" {
+		t.Fatalf("anonymous map client must not receive driver_id; got %s", raw)
+	}
+	if _, ok := resp["status"]; !ok {
+		t.Fatal("anonymous map client should still receive status")
 	}
 }
 
@@ -304,11 +308,18 @@ func TestTripInfo_AnonymousLimitedToActiveTripWithoutCoordinates(t *testing.T) {
 	if code, _ := call("trip-f", nil); code != http.StatusNotFound {
 		t.Fatalf("anonymous finished trip status=%d, want 404", code)
 	}
-	// Participants (including the weak ?driver_id= viewer) keep coordinates and
-	// can read finished trips.
+	// The anonymous payload must not hand out the driver's id: it is a small
+	// integer, and a legacy route used to accept a bare ?driver_id= as identity.
+	if v, ok := anon["driver_id"]; ok && v != float64(0) {
+		t.Fatalf("anonymous caller got top-level driver_id=%v", v)
+	}
+	if d, ok := anon["driver"].(map[string]any); ok && d["id"] != "" {
+		t.Fatalf("anonymous caller got nested driver.id=%v", d["id"])
+	}
+	// Participants keep coordinates and can read finished trips.
 	for _, as := range []*auth.User{
 		{UserID: 2, Role: domain.RoleRider},
-		{UserID: 7, Role: domain.RoleDriver, ViewerOnly: true},
+		{UserID: 7, Role: domain.RoleDriver},
 	} {
 		code, body := call("trip-f", as)
 		if code != http.StatusOK {

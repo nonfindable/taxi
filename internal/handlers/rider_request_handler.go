@@ -270,6 +270,8 @@ func mapRiderRequestErrorWithContext(c *gin.Context, err error, db *sql.DB, ride
 		writeRiderAPIError(c, http.StatusForbidden, "phone_required", "Telefon raqamingiz profilda yo‘q. Iltimos, rider botda kontakt yuboring.")
 	case errors.Is(err, services.ErrRiderRequestAbuseBlocked):
 		writeRiderAPIError(c, http.StatusForbidden, "abuse_blocked", "Buyurtma vaqtincha cheklangan. Keyinroq qayta urinib ko‘ring.")
+	case errors.Is(err, services.ErrRiderRequestActiveTrip):
+		writeRiderAPIError(c, http.StatusConflict, "active_trip", "Sizda faol safar bor. Yangi buyurtma berishdan oldin uni yakunlang yoki bekor qiling.")
 	case errors.Is(err, services.ErrRiderRequestDuplicatePending):
 		// Include the blocking request so the client can offer to cancel it. Without
 		// this the only escape from an abandoned request is the 30-minute server-side

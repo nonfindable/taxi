@@ -140,6 +140,13 @@ func main() {
 	safe.GoSupervised(ctx, "legal_reaccept_notifier", func() { driverbot.RunLegalReacceptNotifier(ctx, database, driverBot) })
 	safe.GoSupervised(ctx, "broadcast_fanout_worker", func() { services.RunBroadcastFanoutWorker(ctx, database, riderBot, cfg) })
 	safe.GoSupervised(ctx, "retention_worker", func() { services.RunRetentionWorker(ctx, database) })
+	// Dispatch loops are in-memory; pick up rides that were mid-dispatch when the
+	// previous process stopped (deploy, restart, crash).
+	safe.Go("resume_pending_dispatch", func() {
+		if n := matchSvc.ResumePendingDispatch(ctx); n > 0 {
+			log.Printf("dispatch: resumed %d pending request(s) after startup", n)
+		}
+	})
 
 	srv := server.New(database, cfg, tripSvc, matchSvc, assignSvc, driverBot, riderBot, hub, fareSvc, riderAuthSvc, riderReqAppSvc)
 	// Timeouts: slow-loris and idle-connection protection. WriteTimeout must

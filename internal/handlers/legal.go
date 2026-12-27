@@ -3,7 +3,6 @@ package handlers
 import (
 	"database/sql"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"taxi-mvp/internal/auth"
@@ -15,16 +14,10 @@ type legalAcceptBody struct {
 	Version int `json:"version"` // ignored; server accepts only active versions
 }
 
+// clientIP is the engine-resolved client address (see server.configureClientIP);
+// never the raw leftmost X-Forwarded-For entry, which the client controls.
 func clientIP(c *gin.Context) string {
-	if xff := strings.TrimSpace(c.GetHeader("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	host := c.Request.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		return host[:i]
-	}
-	return host
+	return c.ClientIP()
 }
 
 // LegalActiveDocuments returns active legal texts for the authenticated user's role.

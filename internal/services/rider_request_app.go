@@ -27,6 +27,8 @@ var (
 	ErrRiderRequestPhoneRequired    = errors.New("rider_request: phone required")
 	ErrRiderRequestAbuseBlocked     = errors.New("rider_request: abuse block active")
 	ErrRiderRequestDuplicatePending = errors.New("rider_request: already has pending request")
+	// ErrRiderRequestActiveTrip: the rider is already on a WAITING/ARRIVED/STARTED trip.
+	ErrRiderRequestActiveTrip       = errors.New("rider_request: rider already has an active trip")
 	ErrRiderRequestNotFound         = errors.New("rider_request: not found")
 	ErrRiderRequestNotYours         = errors.New("rider_request: not your request")
 	ErrRiderRequestConflictState    = errors.New("rider_request: invalid state for operation")
@@ -112,8 +114,13 @@ func (s *RiderRequestAppService) CreatePickupRequest(ctx context.Context, riderU
 		`SELECT 1 FROM ride_requests WHERE rider_user_id = ?1 AND status = ?2 LIMIT 1`,
 		riderUserID, domain.RequestStatusPending).Scan(&existing); err == nil {
 		return "", ErrRiderRequestDuplicatePending
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
+	}
+	if active, err := RiderHasActiveTrip(ctx, s.db, riderUserID); err != nil {
+		return "", err
+	} else if active {
+		return "", ErrRiderRequestActiveTrip
 	}
 
 	reqUUID := uuid.New()
@@ -237,6 +244,11 @@ func (s *RiderRequestAppService) ConfirmRequest(ctx context.Context, riderUserID
 	if st != domain.RequestStatusPending || est <= 0 {
 		return ErrRiderRequestConflictState
 	}
+	if active, err := RiderHasActiveTrip(ctx, s.db, riderUserID); err != nil {
+		return err
+	} else if active {
+		return ErrRiderRequestActiveTrip
+	}
 	if !utils.PickupCoordsDispatchable(pickupLat, pickupLng) {
 		log.Printf("rider_request_app: confirm request=%s rejected invalid pickup lat=%.6f lng=%.6f", requestID, pickupLat, pickupLng)
 		return ErrRiderRequestInvalidCoords
@@ -356,14 +368,20 @@ func (s *RiderRequestAppService) CancelRequest(ctx context.Context, riderUserID 
 				Result:    "noop",
 			}, nil
 		default:
-			return nil, ErrRiderRequestConflictState
+			// A driver cancel leaves this trip row terminal (CANCELLED_BY_DRIVER)
+			// while the request goes back to PENDING for another driver. That old
+			// trip must not block the rider from cancelling the live request:
+			// fall through to the pending-request path below.
+			if reqStatus != domain.RequestStatusPending {
+				return nil, ErrRiderRequestConflictState
+			}
 		}
 	}
 	if tripErr != nil && !errors.Is(tripErr, sql.ErrNoRows) {
 		return nil, tripErr
 	}
 
-	// No trip exists yet: cancel only while request is still pending (dispatch window).
+	// No live trip: cancel only while request is still pending (dispatch window).
 	switch reqStatus {
 	case domain.RequestStatusCancelled:
 		return &RiderCancelResponse{
@@ -453,4 +471,18 @@ func estimateRideRequestPrice(ctx context.Context, db *sql.DB, cfg *config.Confi
 		pricePerKm = cfg.PricePerKm
 	}
 	return utils.CalculateFareRounded(float64(startingFee), float64(pricePerKm), distanceKm)
+}
+
+// RiderHasActiveTrip reports whether the rider is on a WAITING, ARRIVED or
+// STARTED trip. Only the PENDING request was ever checked, so a rider mid-trip
+// could order again and end up with two drivers; TryAssign enforces the same
+// rule inside its transaction, this is the early, user-facing refusal.
+func RiderHasActiveTrip(ctx context.Context, db *sql.DB, riderUserID int64) (bool, error) {
+	var one int
+	err := db.QueryRowContext(ctx, `SELECT 1 FROM trips WHERE rider_user_id = ?1 AND status IN (?2, ?3, ?4) LIMIT 1`,
+		riderUserID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }

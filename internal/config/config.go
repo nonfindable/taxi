@@ -35,6 +35,10 @@ type Config struct {
 	AdminID                      int64  // Telegram user ID of the admin (only this user can use admin bot fare menu)
 	AdminBotToken                string // Telegram bot token for admin bot (optional; if empty, admin bot is not started)
 	AdminAPIToken                string // Required to mount /admin HTTP API; Bearer token for dashboard. If empty, admin routes are not mounted.
+	// AdminDashboardPassword (env ADMIN_DASHBOARD_PASSWORD, >= 12 chars) enables
+	// POST /admin/auth/login, which trades it for a 12h session token. Lives only
+	// on the server: the dashboard must never be built with a password or token.
+	AdminDashboardPassword string
 	// RiderJWTSecret signs native rider access JWTs (env RIDER_JWT_SECRET, >= 32 bytes).
 	// Empty → legacy key derived from RIDER_BOT_TOKEN (a loud warning is logged at startup).
 	RiderJWTSecret        string
@@ -49,6 +53,44 @@ type Config struct {
 	DispatchOfferVisibleSeconds int // Per-driver app queue visibility after offer created_at (e.g. 90); offers also end on accept/cancel/expired
 	// PickupStartMaxMeters: driver must be within this distance of pickup to start from WAITING (or to mark ARRIVED).
 	PickupStartMaxMeters int
+	// ClientIPHeader (env CLIENT_IP_HEADER) names a header set by the edge in
+	// front of the service that carries the real client IP and that clients
+	// cannot forge. Default CF-Connecting-IP: Render sits behind Cloudflare, which
+	// overwrites it. "none" disables it (then only TrustedProxies applies).
+	ClientIPHeader string
+	// TrustedProxies (env TRUSTED_PROXIES, comma-separated IPs/CIDRs) are the
+	// hops whose X-Forwarded-For entries are believed. Default: private and
+	// loopback ranges only. Never trust every hop: Render appends to a client-
+	// supplied X-Forwarded-For, so its leftmost entry is attacker-controlled.
+	TrustedProxies []string
+}
+
+// DefaultTrustedProxies are private-network and loopback ranges (platform-internal hops).
+var DefaultTrustedProxies = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7"}
+
+func parseClientIPHeader() string {
+	v := strings.TrimSpace(os.Getenv("CLIENT_IP_HEADER"))
+	switch strings.ToLower(v) {
+	case "":
+		return "CF-Connecting-IP"
+	case "none", "off", "false", "0":
+		return ""
+	}
+	return v
+}
+
+func parseTrustedProxies() []string {
+	raw := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES"))
+	if raw == "" {
+		return append([]string(nil), DefaultTrustedProxies...)
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // Load reads .env (if present) and builds Config from env with defaults.
@@ -91,6 +133,7 @@ func Load() (*Config, error) {
 		AdminID:                      getEnvInt64("ADMIN_ID", 0),
 		AdminBotToken:                getEnvFirst("ADMIN_BOT_TOKEN", "ADMIN_BOT", ""),
 		AdminAPIToken:                strings.TrimSpace(os.Getenv("ADMIN_API_TOKEN")),
+		AdminDashboardPassword:       strings.TrimSpace(os.Getenv("ADMIN_DASHBOARD_PASSWORD")),
 		RiderJWTSecret:               strings.TrimSpace(os.Getenv("RIDER_JWT_SECRET")),
 		InfiniteDriverBalance:        envTruthy("INFINITE_DRIVER_BALANCE", false),
 		CommissionPercent:            getEnvInt("COMMISSION_PERCENT", 5),
@@ -100,6 +143,8 @@ func Load() (*Config, error) {
 		DispatchDriverCooldownSec:    getEnvInt("DISPATCH_DRIVER_COOLDOWN_SECONDS", 5),
 		DispatchOfferVisibleSeconds:  getEnvInt("DISPATCH_OFFER_VISIBLE_SECONDS", 90),
 		PickupStartMaxMeters:         pickupStartMaxM,
+		ClientIPHeader:               parseClientIPHeader(),
+		TrustedProxies:               parseTrustedProxies(),
 	}
 
 	if cfg.RiderBotToken == "" {

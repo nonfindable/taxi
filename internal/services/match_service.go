@@ -192,6 +192,37 @@ func (s *MatchService) StartPriorityDispatch(ctx context.Context, requestID stri
 	safe.Go("priority_dispatch", func() { s.runPriorityDispatch(context.Background(), requestID) })
 }
 
+// ResumePendingDispatch restarts dispatch for every confirmed, unexpired
+// PENDING request. Dispatch loops live only in process memory, so a restart or
+// deploy silently stopped them: riders already waiting got no further offers
+// and sat out the full TTL ("no driver found"). Drivers already offered a
+// request keep their request_notifications row and are not offered it twice.
+// Returns how many requests were resumed.
+func (s *MatchService) ResumePendingDispatch(ctx context.Context) int {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM ride_requests
+		WHERE status = ?1 AND expires_at > datetime('now')
+		  AND drop_lat IS NOT NULL AND drop_lng IS NOT NULL
+		  AND COALESCE(estimated_price, 0) > 0
+		  AND COALESCE(destination_confirmed, 0) = 1`, domain.RequestStatusPending)
+	if err != nil {
+		log.Printf("match_service: resume pending dispatch: %v", truncateLog(err.Error(), logMaxChars))
+		return 0
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		s.StartPriorityDispatch(ctx, id)
+	}
+	return len(ids)
+}
+
 // requestStillDispatchable returns true if the request is PENDING, not expired, and ready to dispatch.
 // Destination selection + confirmation is required before dispatch.
 func (s *MatchService) requestStillDispatchable(ctx context.Context, requestID string) bool {
@@ -357,6 +388,10 @@ func (s *MatchService) runPriorityDispatch(ctx context.Context, requestID string
 		return
 	}
 	defer rows.Close()
+	// Rider and driver share one users row, so a driver can order a ride. Never
+	// offer it to themselves (TryAssign refuses the accept as well).
+	var requestRiderID int64
+	_ = s.db.QueryRowContext(ctx, `SELECT rider_user_id FROM ride_requests WHERE id = ?1`, requestID).Scan(&requestRiderID)
 	var candidates []driverCandidate
 	var sqlGridRows, skipEffZero, skipTooFar int
 	for rows.Next() {
@@ -378,6 +413,9 @@ func (s *MatchService) runPriorityDispatch(ctx context.Context, requestID string
 			appLat, appLng = sql.NullFloat64{}, sql.NullFloat64{}
 			appLast = sql.NullString{}
 			appActive = 0
+		}
+		if requestRiderID != 0 && uID == requestRiderID {
+			continue
 		}
 		loc := EffectiveDriverLocation{
 			AppLat:            appLat,
@@ -796,7 +834,8 @@ func (s *MatchService) NotifyDriverOfPendingRequests(ctx context.Context, driver
 		}
 		return
 	}
-	args := []interface{}{domain.RequestStatusPending, driverUserID}
+	// Last arg: never offer a driver their own ride (rider and driver share one users row).
+	args := []interface{}{domain.RequestStatusPending, driverUserID, driverUserID}
 	// Pending requests still dispatchable: TTL is expires_at only (do not require created_at after driver went online).
 	qStrict := `
 		SELECT r.id, r.pickup_lat, r.pickup_lng, r.radius_km, r.pickup_grid
@@ -806,7 +845,8 @@ func (s *MatchService) NotifyDriverOfPendingRequests(ctx context.Context, driver
 		  AND r.drop_lat IS NOT NULL AND r.drop_lng IS NOT NULL
 		  AND COALESCE(r.estimated_price, 0) > 0
 		  AND COALESCE(r.destination_confirmed, 0) = 1
-		  AND NOT EXISTS (SELECT 1 FROM request_notifications n WHERE n.request_id = r.id AND n.driver_user_id = ?)`
+		  AND NOT EXISTS (SELECT 1 FROM request_notifications n WHERE n.request_id = r.id AND n.driver_user_id = ?)
+		  AND r.rider_user_id != ?`
 	qLegacy := `
 		SELECT r.id, r.pickup_lat, r.pickup_lng, r.radius_km, r.pickup_grid
 		FROM ride_requests r
@@ -814,7 +854,8 @@ func (s *MatchService) NotifyDriverOfPendingRequests(ctx context.Context, driver
 		  AND r.expires_at > datetime('now')
 		  AND r.drop_lat IS NOT NULL AND r.drop_lng IS NOT NULL
 		  AND COALESCE(r.estimated_price, 0) > 0
-		  AND NOT EXISTS (SELECT 1 FROM request_notifications n WHERE n.request_id = r.id AND n.driver_user_id = ?)`
+		  AND NOT EXISTS (SELECT 1 FROM request_notifications n WHERE n.request_id = r.id AND n.driver_user_id = ?)
+		  AND r.rider_user_id != ?`
 
 	rows, err := s.db.QueryContext(ctx, qStrict, args...)
 	if err != nil && isMissingColumnErr(err) {
