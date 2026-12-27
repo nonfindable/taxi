@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -29,7 +30,8 @@ func EffectiveAdminAPIToken(configured string) string {
 	return t
 }
 
-// RequireAdminAPIToken requires Authorization: Bearer <token> matching the configured ADMIN_API_TOKEN.
+// RequireAdminAPIToken requires Authorization: Bearer <token> matching the configured ADMIN_API_TOKEN,
+// or a valid dashboard session token from POST /admin/auth/login (see admin_session.go).
 // Callers must not register admin routes when token is empty. Failed attempts
 // are rate limited per client IP (AdminAuthFailureLimiter): once an IP exceeds
 // the failure budget it gets 429 without the token being compared at all.
@@ -52,7 +54,7 @@ func RequireAdminAPIToken(expectedToken string) gin.HandlerFunc {
 			return
 		}
 		got := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
-		if !secureStringEqual(got, expectedToken) {
+		if !secureStringEqual(got, expectedToken) && !VerifyAdminSession(got, time.Now()) {
 			AdminAuthFailureLimiter.Allow(ip) // record the failure
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "admin authentication required"})
 			return
@@ -66,4 +68,44 @@ func secureStringEqual(a, b string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// AdminLoginHandler is POST /admin/auth/login: { "password": "..." } →
+// { "access_token", "token_type": "Bearer", "expires_in" }. Failures share the
+// per-IP AdminAuthFailureLimiter budget with bad tokens, so the password cannot
+// be brute-forced faster than the token.
+func AdminLoginHandler() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !AdminSessionsEnabled() {
+			c.JSON(http.StatusNotFound, gin.H{"error": "admin dashboard login is not configured"})
+			return
+		}
+		ip := c.ClientIP()
+		if blocked, retry := AdminAuthFailureLimiter.Blocked(ip); blocked {
+			AbortRateLimited(c, retry, gin.H{"error": "too many failed admin authentication attempts"})
+			return
+		}
+		var body struct {
+			Password string `json:"password"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		if !CheckAdminDashboardPassword(body.Password) {
+			AdminAuthFailureLimiter.Allow(ip)
+			log.Printf("admin_audit: action=dashboard_login_failed remote_ip=%s", ip)
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "incorrect password"})
+			return
+		}
+		now := time.Now()
+		token, exp, ok := IssueAdminSession(now)
+		if !ok {
+			c.JSON(http.StatusNotFound, gin.H{"error": "admin dashboard login is not configured"})
+			return
+		}
+		log.Printf("admin_audit: action=dashboard_login remote_ip=%s", ip)
+		c.JSON(http.StatusOK, gin.H{
+			"access_token": token,
+			"token_type":   "Bearer",
+			"expires_in":   int(exp.Sub(now).Seconds()),
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,13 +39,29 @@ func TestRateLimiter_FixedWindow(t *testing.T) {
 	}
 }
 
-func TestRateLimiter_MaxKeysFailsClosed(t *testing.T) {
-	l := NewRateLimiter(1, time.Minute)
-	l.maxKeys = 2
-	l.Allow("a")
-	l.Allow("b")
-	if ok, _ := l.Allow("c"); ok {
-		t.Fatal("new key beyond maxKeys must be refused")
+// A full table must not lock out new keys (a flood of junk phone numbers used
+// to make every real login 429), and making room must keep blocked keys.
+func TestRateLimiter_FullTableAdmitsNewKeysAndKeepsBlocked(t *testing.T) {
+	l := NewRateLimiter(2, time.Minute)
+	l.maxKeys = 10
+	l.Allow("abuser")
+	l.Allow("abuser")
+	if ok, _ := l.Allow("abuser"); ok {
+		t.Fatal("abuser should be blocked")
+	}
+	for i := 0; i < 100; i++ {
+		if ok, _ := l.Allow(fmt.Sprintf("junk-%d", i)); !ok {
+			t.Fatalf("new key %d refused on a full table", i)
+		}
+		if len(l.buckets) > l.maxKeys {
+			t.Fatalf("table grew past maxKeys: %d", len(l.buckets))
+		}
+	}
+	if ok, _ := l.Allow("real-user"); !ok {
+		t.Fatal("real user locked out by the flood")
+	}
+	if blocked, _ := l.Blocked("abuser"); !blocked {
+		t.Fatal("flood evicted the blocked abuser")
 	}
 }
 

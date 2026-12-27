@@ -43,6 +43,12 @@ services:
       # (logged at startup) rather than mounting it with a guessable secret.
       - key: ADMIN_API_TOKEN
         sync: false
+      # Admin dashboard login (POST /admin/auth/login → 12h session token).
+      # At least 12 characters. Lives ONLY here — never build the dashboard with
+      # a VITE_ password or token (Vite inlines them into the public bundle).
+      # Changing it signs every dashboard session out.
+      - key: ADMIN_DASHBOARD_PASSWORD
+        sync: false
       - key: ADMIN_BOT_TOKEN
         sync: false
       - key: ADMIN_ID

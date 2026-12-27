@@ -56,45 +56,6 @@ func TryRiderBearerAuth(db *sql.DB, tokens RiderAccessVerifier) gin.HandlerFunc 
 	}
 }
 
-// TryTripScopedDriverID authenticates an approved driver from X-Driver-Id or ?driver_id=
-// for read-only trip surfaces (GET /trip/:id), even when ENABLE_DRIVER_ID_HEADER is false.
-// Mutating driver routes must keep using TryDriverIDHeader gated by the env flag.
-// Invalid/unknown ids are ignored (request continues) so anonymous trip map loads still work.
-func TryTripScopedDriverID(db *sql.DB) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if u := UserFromContext(c.Request.Context()); u != nil {
-			c.Next()
-			return
-		}
-		raw := strings.TrimSpace(c.GetHeader(HeaderDriverID))
-		if raw == "" {
-			for _, key := range []string{"driver_id", "x_driver_id"} {
-				if q := strings.TrimSpace(c.Query(key)); q != "" {
-					raw = q
-					break
-				}
-			}
-		}
-		if raw == "" || db == nil {
-			c.Next()
-			return
-		}
-		uid, st := ResolveDriverUserForXDriverID(c.Request.Context(), db, raw)
-		if st != XDriverIDOK {
-			c.Next()
-			return
-		}
-		c.Request = c.Request.WithContext(WithUser(c.Request.Context(), &User{
-			UserID:         uid,
-			TelegramUserID: 0,
-			Role:           domain.RoleDriver,
-			// Weak, guessable credential: allow the map, withhold contact PII.
-			ViewerOnly: true,
-		}))
-		c.Next()
-	}
-}
-
 // TryOptionalMiniAppAuthDriverOrRider is like RequireMiniAppAuthDriverOrRider but does not
 // abort when initData is missing. Used by GET /trip/:id so legacy Mini App / native clients
 // that omit auth (trip UUID capability URL) still load the map, while initData/Bearer still

@@ -57,6 +57,7 @@ func mirrorDriverWSCredentialsIntoHeaders(allowQuery bool) gin.HandlerFunc {
 func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc *services.MatchService, assignSvc *services.AssignmentService, driverBot *tgbotapi.BotAPI, riderBot *tgbotapi.BotAPI, hub *ws.Hub, fareSvc *services.FareService, riderAuthSvc *services.RiderAuthService, riderReqSvc *services.RiderRequestAppService) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	configureClientIP(r, cfg)
 	// Avoid gin's default access logger which may include full query strings
 	// (e.g. Telegram init_data on websocket requests), causing large stdout/stderr.
 	r.Use(gin.Recovery())
@@ -196,14 +197,12 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 		ws.ServeDriverDispatchWs(dispatchHub, c.Writer, c.Request)
 	})
 
-	// GET /trip/:id: auth optional (legacy Mini App capability URL). Prefer Bearer / initData / trip-scoped driver_id when present.
-	tryTripDriverID := auth.TryTripScopedDriverID(db)
+	// GET /trip/:id: auth optional (legacy Mini App capability URL). Bearer / initData
+	// identify a participant. A bare ?driver_id= is deliberately NOT an identity here:
+	// driver ids are small sequential integers and the anonymous response itself used
+	// to reveal one, so honouring it let any holder of a trip UUID read coordinates.
 	optionalTripAuth := auth.TryOptionalMiniAppAuthDriverOrRider(db, cfg.DriverBotToken, cfg.RiderBotToken)
-	// tryTripDriverID (weak, guessable ?driver_id= → ViewerOnly) runs LAST so any
-	// strong credential (X-Driver-Id when enabled, Bearer, initData) wins and keeps
-	// its full-participant identity; the query only fills the gap for anonymous
-	// capability-URL map loads, which then see coordinates but no contact PII.
-	r.GET("/trip/:id", tryDriverID, tryDriverBearer, tryRiderBearer, optionalTripAuth, tryTripDriverID, handlers.TripInfo(db, cfg, fareSvc))
+	r.GET("/trip/:id", tryDriverID, tryDriverBearer, tryRiderBearer, optionalTripAuth, handlers.TripInfo(db, cfg, fareSvc))
 	// Mini App: try X-Driver-Id first so Start/Cancel/Finish work without initData when header is present
 	r.POST("/driver/location", tryDriverID, tryDriverBearer, driverAuth, driverActionSrc, handlers.DriverLocation(db, tripSvc, matchSvc, driverBot, hub, cfg, fareSvc))
 	// Native driver app location (additive). Does not touch Telegram location fields.
@@ -240,9 +239,10 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	paymentRepo := repositories.NewPaymentRepository(db)
 	tripStatsRepo := repositories.NewTripStatsRepository(db)
 	adminSvc := services.NewAdminService(db, adminDriverRepo, paymentRepo, tripStatsRepo)
-	adminHandlers := handlers.NewAdminHandlers(adminSvc, matchSvc, driverBot, db)
+	adminHandlers := handlers.NewAdminHandlers(adminSvc, matchSvc, driverBot, db).WithTripService(tripSvc)
 	// Tokens shorter than auth.MinAdminAPITokenLen disable the admin API (logged).
 	adminToken := auth.EffectiveAdminAPIToken(cfg.AdminAPIToken)
+	auth.ConfigureAdminSessions(adminToken, cfg.AdminDashboardPassword)
 	adminHandlers.Register(r, adminToken)
 	handlers.RegisterAdminLegalRoutes(r, db, adminToken)
 	return r
@@ -401,4 +401,24 @@ func requestBodyLimit() gin.HandlerFunc {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		c.Next()
 	}
+}
+
+// configureClientIP makes c.ClientIP() trustworthy. It keys the login and admin
+// rate limiters and is stored with legal acceptances, so it must not come from
+// a header the client controls. Gin's default trusts every hop and returns the
+// leftmost X-Forwarded-For entry, which on Render is whatever the client sent.
+func configureClientIP(r *gin.Engine, cfg *config.Config) {
+	proxies := config.DefaultTrustedProxies
+	header := "CF-Connecting-IP"
+	if cfg != nil {
+		proxies = cfg.TrustedProxies
+		header = cfg.ClientIPHeader
+	}
+	if err := r.SetTrustedProxies(proxies); err != nil {
+		log.Printf("server: invalid TRUSTED_PROXIES (%v); trusting no proxies", err)
+		_ = r.SetTrustedProxies(nil)
+	}
+	// Checked first when present; absent → X-Forwarded-For walked right-to-left
+	// over trusted hops, else the TCP peer.
+	r.TrustedPlatform = header
 }

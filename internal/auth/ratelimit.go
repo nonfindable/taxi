@@ -17,8 +17,10 @@ import (
 // per-phone code caps remain the hard limits.
 //
 // Memory is bounded: expired windows are swept at most once per window, and
-// when maxKeys distinct keys are live, new keys are refused (fail closed)
-// until the sweep frees space.
+// when maxKeys distinct keys are live, room is made by evicting keys that are
+// still under their limit (see makeRoomLocked). New keys are never refused for
+// lack of space: refusing them let a flood of junk keys (random phone numbers,
+// say) lock every real user out of login.
 type RateLimiter struct {
 	mu        sync.Mutex
 	limit     int
@@ -64,7 +66,7 @@ func (l *RateLimiter) Allow(key string) (ok bool, retryAfter time.Duration) {
 	b := l.buckets[key]
 	if b == nil || now.Sub(b.start) >= l.window {
 		if b == nil && len(l.buckets) >= l.maxKeys {
-			return false, l.window
+			l.makeRoomLocked(now)
 		}
 		b = &rateWindow{start: now}
 		l.buckets[key] = b
@@ -100,6 +102,36 @@ func (l *RateLimiter) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buckets = make(map[string]*rateWindow)
+}
+
+// makeRoomLocked frees space when the table is full. Order: expired windows;
+// then keys still under their limit (dropping one only forgets a little
+// history, and under a flood these are the junk keys); then, if every live key
+// is blocked, an arbitrary tenth. Blocked keys go last so a flood cannot cheaply
+// unblock an abuser. Frees a batch, not one slot, so the O(n) scan amortises.
+func (l *RateLimiter) makeRoomLocked(now time.Time) {
+	l.sweepLocked(now)
+	target := l.maxKeys - l.maxKeys/10
+	if target < 1 {
+		target = 1
+	}
+	if len(l.buckets) < l.maxKeys {
+		return
+	}
+	for k, b := range l.buckets {
+		if len(l.buckets) <= target {
+			return
+		}
+		if b.count < l.limit {
+			delete(l.buckets, k)
+		}
+	}
+	for k := range l.buckets { // map order is randomised
+		if len(l.buckets) <= target {
+			return
+		}
+		delete(l.buckets, k)
+	}
 }
 
 func (l *RateLimiter) sweepLocked(now time.Time) {

@@ -655,6 +655,12 @@ func handleLocation(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.Config, matchS
 		send(bot, chatID, "ℹ️ Сизда аллақачон фаол сўров бор.\n\nҲайдовчи топилишини кутинг ёки «❌ Бекор қилиш» тугмасини босинг.")
 		return
 	}
+	// Also refuse while the rider is on a live trip: otherwise a second request
+	// dispatches and the rider ends up with two drivers.
+	if active, _ := services.RiderHasActiveTrip(context.Background(), db, userID); active {
+		send(bot, chatID, "ℹ️ Сизда фаол сафар бор.\n\nЯнги буюртма беришдан олдин уни якунланг ёки бекор қилинг.")
+		return
+	}
 
 	requestID := uuid.New()
 	// UTC "YYYY-MM-DD HH:MM:SS" text, matching datetime('now') and every other

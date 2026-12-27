@@ -131,11 +131,22 @@ func ApplyTripCommission(ctx context.Context, db *sql.DB, pay PaymentTXInserter,
 // under one write lock (no deferred-lock upgrade race between read and write). database/sql has no
 // portable BEGIN IMMEDIATE, so the first statement is a no-op write that acquires the write lock.
 func beginImmediateTx(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return BeginImmediateTx(ctx, db, "drivers")
+}
+
+// BeginImmediateTx starts a transaction whose first statement is a no-op write
+// on table, so it holds the write lock before reading. Use it for any
+// transaction that reads and then writes: on SQLite in WAL mode a deferred
+// transaction that reads first fails with SQLITE_BUSY_SNAPSHOT the moment
+// another connection commits in between, and busy_timeout cannot help. Taking
+// the write lock up front makes it wait instead. Harmless on remote Turso.
+// table must be a trusted identifier (a constant), never user input.
+func BeginImmediateTx(ctx context.Context, db *sql.DB, table string) (*sql.Tx, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE drivers SET user_id = user_id WHERE 1 = 0`); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET rowid = rowid WHERE 1 = 0`); err != nil {
 		_ = tx.Rollback()
 		return nil, err
 	}

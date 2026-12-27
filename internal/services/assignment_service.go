@@ -154,7 +154,7 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 		SELECT ?1, ?2, ?3, ?4, ?5
 		WHERE NOT EXISTS (
 			SELECT 1 FROM trips
-			WHERE driver_user_id = ?3 AND status IN (?6, ?7, ?8)
+			WHERE (driver_user_id = ?3 OR rider_user_id = ?4) AND status IN (?6, ?7, ?8)
 		)`,
 		tripID, requestID, driverUserID, riderUserID, domain.TripStatusWaiting,
 		domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted)
@@ -162,9 +162,9 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 		return false, "", err
 	}
 	if inserted, _ := insertRes.RowsAffected(); inserted == 0 {
-		// Driver already has an active trip. Roll back so the request returns to
-		// PENDING and stays available to other drivers.
-		log.Printf("assignment_service: driver %d already has an active trip; request %s left pending", driverUserID, requestID)
+		// Driver — or the rider — already has an active trip. Roll back so the
+		// request returns to PENDING (a rider mid-trip must not get a second driver).
+		log.Printf("assignment_service: driver %d or rider %d already has an active trip; request %s left pending", driverUserID, riderUserID, requestID)
 		return false, "", nil
 	}
 	if err := tx.Commit(); err != nil {
@@ -267,6 +267,7 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 
 // Reasons TryAssign refuses an accept for an ineligible driver (logged only).
 const (
+	acceptRejectOwnRide        = "own_ride"
 	acceptRejectNotOffered     = "not_offered"
 	acceptRejectDriverMissing  = "driver_missing"
 	acceptRejectInactive       = "driver_inactive"
@@ -289,6 +290,16 @@ const (
 //   - balance > 0 unless INFINITE_DRIVER_BALANCE (same rule as dispatch);
 //   - not serving a driver cancellation cooldown (driver_cancel_state).
 func (s *AssignmentService) driverAcceptIneligibleReason(ctx context.Context, tx *sql.Tx, requestID string, driverUserID int64) (string, error) {
+	// Rider and driver share one users row, so one person can order a ride and
+	// accept it themselves — farming the first-trips promo and the inviter's
+	// referral reward with no real passenger. Refuse before anything else.
+	var requestRiderID int64
+	if err := tx.QueryRowContext(ctx, `SELECT rider_user_id FROM ride_requests WHERE id = ?1`, requestID).Scan(&requestRiderID); err != nil {
+		return "", err
+	}
+	if requestRiderID == driverUserID {
+		return acceptRejectOwnRide, nil
+	}
 	var notifStatus string
 	err := tx.QueryRowContext(ctx, `
 		SELECT status FROM request_notifications

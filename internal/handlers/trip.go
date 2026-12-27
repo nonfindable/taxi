@@ -455,8 +455,7 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 		// trip UUID never expires and leaks through links and logs, so once the
 		// trip is over it must stop answering (404, same as unknown id), and while
 		// it is live it never reveals where the rider was picked up or is going.
-		// Authenticated participants (initData / Bearer / ?driver_id= viewer) are
-		// unaffected.
+		// Authenticated participants (initData / Bearer) are unaffected.
 		anonymous := u == nil
 		if anonymous && domain.IsTerminal(status) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "trip not found"})
@@ -563,8 +562,12 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 				lngPtr = &lng
 				loc = &DriverLocationObject{Lat: lat, Lng: lng}
 			}
+			driverIDStr := fmt.Sprintf("%d", effectiveDriverUserID)
+			if u == nil {
+				driverIDStr = "" // see top-level driver_id below
+			}
 			driverObj = &DriverObject{
-				ID:       fmt.Sprintf("%d", effectiveDriverUserID),
+				ID:       driverIDStr,
 				Name:     name,
 				Phone:    phone,
 				Car:      car,
@@ -604,9 +607,10 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 				FareAmount: fareAmountPtr,
 			},
 		}
-		// Top-level driver_id is for driver / anonymous map clients; omit for authenticated riders
-		// (nested driver.id remains for display).
-		if u == nil || u.Role == domain.RoleDriver {
+		// Top-level driver_id only for the authenticated driver. Never for anonymous
+		// callers: a driver id is a guessable integer that other surfaces accept as a
+		// (weak) identity, so handing it to whoever holds the trip UUID is a lever.
+		if u != nil && u.Role == domain.RoleDriver {
 			resp.DriverID = effectiveDriverUserID
 		}
 		// Contact details are for participants only. An anonymous caller holding
@@ -614,10 +618,7 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 		// never phone numbers or names: the UUID travels in tracking links, query
 		// strings and logs, so it is a weak secret to hang PII on — and it never
 		// expires, so a leaked id would otherwise expose both parties forever.
-		// A ViewerOnly identity (bare ?driver_id= on the read-only map) is not a
-		// proven participant, so it gets the map but never contact details — same
-		// rule as an anonymous caller. Only initData/Bearer participants see PII.
-		participant := u != nil && !u.ViewerOnly
+		participant := u != nil
 		if participant {
 			if riderPhone.Valid {
 				resp.RiderPhone = riderPhone.String
@@ -645,10 +646,9 @@ func TripInfo(db *sql.DB, cfg *config.Config, fareSvc *services.FareService) gin
 			if phone == "" && driverUserPhone.Valid {
 				phone = strings.TrimSpace(driverUserPhone.String)
 			}
-			// Same rule as the rider side above: an anonymous tracking link — or a
-			// weak ViewerOnly ?driver_id= identity — gets the map payload (plate,
-			// car, colour) but not the driver's phone number.
-			if u == nil || u.ViewerOnly {
+			// Same rule as the rider side above: an anonymous tracking link gets the
+			// map payload (plate, car, colour) but not the driver's phone number.
+			if u == nil {
 				phone = ""
 			}
 			if phone != "" || strings.TrimSpace(driverCarType.String) != "" || strings.TrimSpace(driverColor.String) != "" || plate != "" {

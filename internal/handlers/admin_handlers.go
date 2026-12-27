@@ -13,6 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"taxi-mvp/internal/auth"
+	"taxi-mvp/internal/domain"
+	"taxi-mvp/internal/repositories"
 	"taxi-mvp/internal/services"
 	"taxi-mvp/internal/utils"
 )
@@ -23,6 +25,15 @@ type AdminHandlers struct {
 	matchSvc  *services.MatchService
 	driverBot *tgbotapi.BotAPI
 	db        *sql.DB
+	tripSvc   *services.TripService // optional; enables the /trips admin actions
+}
+
+// WithTripService enables the stuck-trip admin routes (list, force-finish, cancel).
+func (h *AdminHandlers) WithTripService(tripSvc *services.TripService) *AdminHandlers {
+	if h != nil {
+		h.tripSvc = tripSvc
+	}
+	return h
 }
 
 // NewAdminHandlers creates AdminHandlers. driverBot can be nil; then verify notifications are skipped.
@@ -43,7 +54,10 @@ func (h *AdminHandlers) Register(r *gin.Engine, adminAPIToken string) {
 		return
 	}
 	mw := auth.RequireAdminAPIToken(adminAPIToken)
+	login := auth.AdminLoginHandler()
 	for _, base := range []string{"/admin", "/api/admin", "/api/v1/admin", "/v1/admin"} {
+		// Outside the token middleware: this is how the dashboard obtains a token.
+		r.POST(base+"/auth/login", login)
 		g := r.Group(base, mw)
 		g.GET("/drivers", h.ListDrivers)
 		g.GET("/map/drivers", h.ListDriversForMap)
@@ -59,6 +73,11 @@ func (h *AdminHandlers) Register(r *gin.Engine, adminAPIToken string) {
 		g.POST("/drivers/:id/verify", h.VerifyDriver)
 		g.GET("/payments", h.ListPayments)
 		g.GET("/dashboard", h.Dashboard)
+		if h.tripSvc != nil && h.db != nil {
+			g.GET("/trips/stale", h.ListStaleTrips)
+			g.POST("/trips/:id/finish", h.ForceFinishTrip)
+			g.POST("/trips/:id/cancel", h.ForceCancelTrip)
+		}
 	}
 }
 
@@ -633,4 +652,73 @@ func (h *AdminHandlers) Dashboard(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, summary)
+}
+
+// ListStaleTrips lists live trips with no status change or GPS point for
+// ?minutes= (default 120). Nothing ends these on its own: a STARTED trip may
+// only become FINISHED, and only the driver can press finish.
+func (h *AdminHandlers) ListStaleTrips(c *gin.Context) {
+	minutes, _ := strconv.Atoi(c.DefaultQuery("minutes", "120"))
+	if minutes <= 0 {
+		minutes = 120
+	}
+	trips, err := repositories.NewTripRepo(h.db).ListStaleActiveTrips(c.Request.Context(), minutes)
+	if err != nil {
+		log.Printf("admin stale trips: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list trips"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"trips": trips, "older_than_minutes": minutes})
+}
+
+// ForceFinishTrip finishes a STARTED trip for its driver; fare and commission
+// are settled from the distance recorded so far (normal finish path).
+func (h *AdminHandlers) ForceFinishTrip(c *gin.Context) {
+	tripID := strings.TrimSpace(c.Param("id"))
+	res, err := h.tripSvc.AdminForceFinish(c.Request.Context(), tripID)
+	if err != nil {
+		writeAdminTripError(c, err)
+		return
+	}
+	adminAudit(c, "trip_force_finish", 0, "trip_id=%s result=%s", tripID, res.Result)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "trip_id": tripID, "status": res.Status, "result": res.Result})
+}
+
+type adminCancelTripBody struct {
+	Reason string `json:"reason"`
+}
+
+// ForceCancelTrip cancels a WAITING/ARRIVED/STARTED trip with no fare.
+// Body: { "reason": "..." } (required: it is stored on the trip and audited).
+func (h *AdminHandlers) ForceCancelTrip(c *gin.Context) {
+	tripID := strings.TrimSpace(c.Param("id"))
+	var body adminCancelTripBody
+	_ = c.ShouldBindJSON(&body)
+	body.Reason = strings.TrimSpace(body.Reason)
+	if body.Reason == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "reason is required"})
+		return
+	}
+	if len(body.Reason) > 500 {
+		body.Reason = body.Reason[:500]
+	}
+	res, err := h.tripSvc.AdminCancel(c.Request.Context(), tripID, "admin: "+body.Reason)
+	if err != nil {
+		writeAdminTripError(c, err)
+		return
+	}
+	adminAudit(c, "trip_force_cancel", 0, "trip_id=%s result=%s reason=%q", tripID, res.Result, body.Reason)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "trip_id": tripID, "status": res.Status, "result": res.Result})
+}
+
+func writeAdminTripError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, domain.ErrTripNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "trip not found"})
+	case errors.Is(err, domain.ErrInvalidTransition), errors.Is(err, domain.ErrAlreadyFinished), errors.Is(err, domain.ErrAlreadyCancelled):
+		c.JSON(http.StatusConflict, gin.H{"error": "trip is not in a state that allows this action"})
+	default:
+		log.Printf("admin trip action: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "trip action failed"})
+	}
 }

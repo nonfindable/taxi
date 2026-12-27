@@ -3,6 +3,7 @@ package auth
 import (
 	"database/sql"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"taxi-mvp/internal/domain"
@@ -66,12 +67,29 @@ func RequireDriverAuth(db *sql.DB, driverBotToken string, enableDriverIDHeader b
 		if initData != "" {
 			telegramUserID, err := VerifyMiniAppInitData(driverBotToken, initData)
 			if err == nil {
-				userID, role, err := ResolveUserFromTelegramID(c.Request.Context(), db, telegramUserID)
+				userID, _, err := ResolveUserFromTelegramID(c.Request.Context(), db, telegramUserID)
 				if err == nil {
+					// Same gate as the Bearer and X-Driver-Id paths: only an approved
+					// driver may use driver routes. initData proves the Telegram account,
+					// not that it is a driver — a pending, rejected or rider-only account
+					// could otherwise go online, post locations and open the dispatch socket.
+					var ver sql.NullString
+					verr := db.QueryRowContext(c.Request.Context(), `SELECT verification_status FROM drivers WHERE user_id = ?1`, userID).Scan(&ver)
+					if verr != nil || !strings.EqualFold(strings.TrimSpace(ver.String), "approved") {
+						c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+							"ok":      false,
+							"code":    "DRIVER_NOT_APPROVED",
+							"error":   "driver not approved",
+							"message": "driver registration pending approval",
+						})
+						return
+					}
 					c.Request = c.Request.WithContext(WithUser(c.Request.Context(), &User{
 						UserID:         userID,
 						TelegramUserID: telegramUserID,
-						Role:           role,
+						// An approved drivers row makes this a driver even when users.role
+						// was last flipped by the rider bot (one users row per person).
+						Role: domain.RoleDriver,
 					}))
 					c.Next()
 					return
