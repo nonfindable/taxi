@@ -200,7 +200,8 @@ func (s *RiderRequestAppService) SetDestination(ctx context.Context, riderUserID
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE ride_requests
 		SET drop_lat = ?1, drop_lng = ?2, drop_name = ?3, estimated_price = ?4, expires_at = datetime('now', ?5)
-		WHERE id = ?6 AND rider_user_id = ?7 AND status = ?8`,
+		WHERE id = ?6 AND rider_user_id = ?7 AND status = ?8
+		  AND COALESCE(destination_confirmed, 0) = 0`,
 		dropLat, dropLng, strings.TrimSpace(dropName), estPrice, ttl, requestID, riderUserID, domain.RequestStatusPending)
 	if err != nil {
 		return 0, err

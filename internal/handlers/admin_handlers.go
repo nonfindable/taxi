@@ -450,6 +450,10 @@ func (h *AdminHandlers) AddBalance(c *gin.Context) {
 			c.Status(http.StatusNoContent)
 			return
 		}
+		if errors.Is(err, sql.ErrNoRows) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "driver not found"})
+			return
+		}
 		log.Printf("admin_add_balance: driver_id=%d amount=%d err=%v", driverID, req.Amount, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to add balance"})
 		return
@@ -701,7 +705,7 @@ func (h *AdminHandlers) ForceCancelTrip(c *gin.Context) {
 		return
 	}
 	if len(body.Reason) > 500 {
-		body.Reason = body.Reason[:500]
+		body.Reason = strings.ToValidUTF8(body.Reason[:500], "") // the cut can split a Cyrillic letter
 	}
 	res, err := h.tripSvc.AdminCancel(c.Request.Context(), tripID, "admin: "+body.Reason)
 	if err != nil {

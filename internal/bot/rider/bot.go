@@ -745,11 +745,9 @@ func handleDestinationPlaceCallback(bot *tgbotapi.BotAPI, db *sql.DB, cfg *confi
 	if cfg != nil && cfg.RequestExpiresSeconds > 0 {
 		ttl = fmt.Sprintf("+%d seconds", cfg.RequestExpiresSeconds)
 	}
-	_, _ = db.ExecContext(context.Background(), `
-		UPDATE ride_requests
-		SET drop_lat = ?1, drop_lng = ?2, drop_name = ?3, estimated_price = ?4, expires_at = datetime('now', ?5)
-		WHERE id = ?6 AND rider_user_id = ?7 AND status = ?8`,
-		dropLat, dropLng, strings.TrimSpace(name), estPrice, ttl, requestID, riderUserID, domain.RequestStatusPending)
+	if !saveRequestDestination(bot, db, q.Message.Chat.ID, requestID, riderUserID, dropLat, dropLng, name, estPrice, ttl) {
+		return
+	}
 
 	sendRiderEstimateConfirm(bot, q.Message.Chat.ID, requestID, estPrice)
 }
@@ -804,13 +802,76 @@ func handleDestinationWebAppData(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.C
 	if cfg != nil && cfg.RequestExpiresSeconds > 0 {
 		ttl = fmt.Sprintf("+%d seconds", cfg.RequestExpiresSeconds)
 	}
-	_, _ = db.ExecContext(context.Background(), `
-		UPDATE ride_requests
-		SET drop_lat = ?1, drop_lng = ?2, drop_name = ?3, estimated_price = ?4, expires_at = datetime('now', ?5)
-		WHERE id = ?6 AND rider_user_id = ?7 AND status = ?8`,
-		p.Lat, p.Lng, name, estPrice, ttl, requestID, riderUserID, domain.RequestStatusPending)
+	if !saveRequestDestination(bot, db, chatID, requestID, riderUserID, p.Lat, p.Lng, name, estPrice, ttl) {
+		return
+	}
 
 	sendRiderEstimateConfirm(bot, chatID, requestID, estPrice)
+}
+
+const (
+	riderDestinationLockedMsg     = "ℹ️ Буюртма аллақачон тасдиқланган, манзилни ўзгартириб бўлмайди.\n\nБошқа манзил керак бўлса, «❌ Бекор қилиш» тугмасини босиб, янги буюртма беринг."
+	riderDestinationSaveFailedMsg = "❌ Манзилни сақлаб бўлмади.\n\nИлтимос, қайта уриниб кўринг."
+)
+
+// setUnconfirmedDestination stores the destination and estimate of a PENDING request the rider has not
+// confirmed yet. Reports false when nothing changed. Buttons of old messages stay tappable in Telegram,
+// so without the destination_confirmed guard a late tap rewrote a ride already being offered to drivers.
+func setUnconfirmedDestination(ctx context.Context, db *sql.DB, requestID string, riderUserID int64, lat, lng float64, name string, estPrice int64, ttl string) (bool, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE ride_requests
+		SET drop_lat = ?1, drop_lng = ?2, drop_name = ?3, estimated_price = ?4, expires_at = datetime('now', ?5)
+		WHERE id = ?6 AND rider_user_id = ?7 AND status = ?8
+		  AND COALESCE(destination_confirmed, 0) = 0`,
+		lat, lng, strings.TrimSpace(name), estPrice, ttl, requestID, riderUserID, domain.RequestStatusPending)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// clearUnconfirmedDestination is the "change destination" counterpart of setUnconfirmedDestination.
+func clearUnconfirmedDestination(ctx context.Context, db *sql.DB, requestID string, riderUserID int64) (bool, error) {
+	res, err := db.ExecContext(ctx, `
+		UPDATE ride_requests
+		SET drop_lat = NULL, drop_lng = NULL, drop_name = NULL, estimated_price = 0
+		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3
+		  AND COALESCE(destination_confirmed, 0) = 0`,
+		requestID, riderUserID, domain.RequestStatusPending)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func requestDestinationConfirmed(ctx context.Context, db *sql.DB, requestID string, riderUserID int64) bool {
+	var confirmed int
+	err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(destination_confirmed, 0) FROM ride_requests
+		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3`,
+		requestID, riderUserID, domain.RequestStatusPending).Scan(&confirmed)
+	return err == nil && confirmed == 1
+}
+
+// saveRequestDestination stores the chosen destination and tells the rider when it could not be stored.
+// Reports whether the caller should go on to show the price estimate.
+func saveRequestDestination(bot *tgbotapi.BotAPI, db *sql.DB, chatID int64, requestID string, riderUserID int64, lat, lng float64, name string, estPrice int64, ttl string) bool {
+	ctx := context.Background()
+	saved, err := setUnconfirmedDestination(ctx, db, requestID, riderUserID, lat, lng, name, estPrice, ttl)
+	if err != nil {
+		log.Printf("rider: save destination request=%s: %v", requestID, err)
+	}
+	if saved {
+		return true
+	}
+	if requestDestinationConfirmed(ctx, db, requestID, riderUserID) {
+		send(bot, chatID, riderDestinationLockedMsg)
+	} else {
+		send(bot, chatID, riderDestinationSaveFailedMsg)
+	}
+	return false
 }
 
 func sendRiderEstimateConfirm(bot *tgbotapi.BotAPI, chatID int64, requestID string, estPrice int64) {
@@ -836,11 +897,16 @@ func handleRequestChangeCallback(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.C
 		return
 	}
 	// Allow changing destination only until confirmed: clear previous destination + estimate.
-	_, _ = db.ExecContext(context.Background(), `
-		UPDATE ride_requests
-		SET drop_lat = NULL, drop_lng = NULL, drop_name = NULL, estimated_price = 0, destination_confirmed = 0
-		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3`,
-		requestID, riderUserID, domain.RequestStatusPending)
+	cleared, err := clearUnconfirmedDestination(context.Background(), db, requestID, riderUserID)
+	if err != nil {
+		log.Printf("rider: clear destination request=%s: %v", requestID, err)
+		send(bot, q.Message.Chat.ID, riderDestinationSaveFailedMsg)
+		return
+	}
+	if !cleared && requestDestinationConfirmed(context.Background(), db, requestID, riderUserID) {
+		send(bot, q.Message.Chat.ID, riderDestinationLockedMsg)
+		return
+	}
 	sendDestinationPage(bot, db, cfg, q.Message.Chat.ID, riderUserID, requestID, 1, 0)
 	_ = matchService
 }

@@ -82,6 +82,11 @@ func DriverLocation(db *sql.DB, tripSvc *services.TripService, matchSvc *service
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 			return
 		}
+		// Same check as POST /driver/location/app: these points feed dispatch and the metered fare.
+		if !validLatLng(req.Lat, req.Lng) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid lat/lng"})
+			return
+		}
 		ctx := c.Request.Context()
 		driverID := u.UserID
 		// One query for the active trip (id+status) AND the driver legal check —
