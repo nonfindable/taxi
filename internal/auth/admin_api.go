@@ -1,8 +1,8 @@
 package auth
 
 import (
-	"errors"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
