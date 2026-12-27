@@ -242,7 +242,7 @@ func New(db *sql.DB, cfg *config.Config, tripSvc *services.TripService, matchSvc
 	adminHandlers := handlers.NewAdminHandlers(adminSvc, matchSvc, driverBot, db).WithTripService(tripSvc)
 	// Tokens shorter than auth.MinAdminAPITokenLen disable the admin API (logged).
 	adminToken := auth.EffectiveAdminAPIToken(cfg.AdminAPIToken)
-	auth.ConfigureAdminSessions(adminToken, cfg.AdminDashboardPassword)
+	auth.ConfigureAdminSessions(adminToken)
 	adminHandlers.Register(r, adminToken)
 	handlers.RegisterAdminLegalRoutes(r, db, adminToken)
 	return r

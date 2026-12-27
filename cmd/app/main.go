@@ -12,6 +12,7 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"taxi-mvp/internal/accounting"
+	"taxi-mvp/internal/auth"
 	"taxi-mvp/internal/bot"
 	driverbot "taxi-mvp/internal/bot/driver"
 	"taxi-mvp/internal/config"
@@ -211,6 +212,15 @@ func main() {
 	go runBot("driver_bot", func() {
 		bot.RunDriverBot(ctx, cfg, database, driverBot, matchSvc, assignSvc, tripSvc)
 	})
+	// Admin dashboard login: a one-time code goes to ADMIN_ID through the admin bot.
+	if adminBot != nil && cfg.AdminID != 0 {
+		auth.ConfigureAdminCodeSender(func(_ context.Context, text string) error {
+			_, err := adminBot.Send(tgbotapi.NewMessage(cfg.AdminID, text))
+			return err
+		})
+	} else {
+		log.Printf("admin_auth: ADMIN_BOT_TOKEN / ADMIN_ID not set; admin dashboard login disabled")
+	}
 	if adminBot != nil && cfg.AdminID != 0 {
 		wg.Add(1)
 		go runBot("admin_bot", func() {

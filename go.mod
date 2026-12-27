@@ -1,13 +1,8 @@
 module taxi-mvp
 
-go 1.25.0
+go 1.26.0
 
-// Pin a patched toolchain so local builds match the Docker builder image
-// (golang:1.25-alpine). Without this, `go 1.25.0` alone makes GOTOOLCHAIN=auto
-// fetch the unpatched 1.25.0 stdlib locally. 1.25.13 fixes the reachable
-// net/http, crypto/tls, net/url, encoding/xml, encoding/asn1 and x/net/idna
-// advisories that govulncheck flagged on 1.25.12.
-toolchain go1.25.13
+toolchain go1.26.12
 
 require (
 	github.com/gin-gonic/gin v1.12.0
@@ -54,12 +49,12 @@ require (
 	go.mongodb.org/mongo-driver/v2 v2.8.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/arch v0.29.0 // indirect
-	golang.org/x/crypto v0.54.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/exp v0.0.0-20240325151524-a685a6edb6d8 // indirect
-	golang.org/x/net v0.57.0 // indirect
-	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/text v0.40.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	modernc.org/gc/v3 v3.0.0-20240107210532-573471604cb6 // indirect
 	modernc.org/libc v1.55.3 // indirect

@@ -1,7 +1,7 @@
 # Builder must be >= the `go` directive in go.mod. Official golang images pin
 # GOTOOLCHAIN=local, so an older builder cannot silently fall back to its own
 # older stdlib — keep this tag in step with go.mod when that directive moves.
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
