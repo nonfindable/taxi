@@ -82,8 +82,11 @@ Account deletion (Google Play compliance) and WS tickets:
 ```
 DELETE /v1/rider/account          Authorization: Bearer <access_token>
   200 {"ok":true}        // phone/name/Telegram link erased, all sessions revoked,
-                         // pending request cancelled; trips are kept anonymized
-  409 invalid_state      // a trip is WAITING/ARRIVED/STARTED — finish/cancel first
+                         // pending request cancelled; trips are kept anonymized.
+                         // If the person also has a driver account, that account and
+                         // its Telegram link are kept; only rider data is erased
+  409 invalid_state      // a trip is WAITING/ARRIVED/STARTED (as passenger or as
+                         // driver) — finish/cancel first
 
 POST /v1/rider/ws-ticket          Authorization: Bearer <access_token>
   200 {"ticket":"...","expires_in":60}

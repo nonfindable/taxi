@@ -171,6 +171,10 @@ func (s *AssignmentService) TryAssign(ctx context.Context, requestID string, dri
 		return false, "", err
 	}
 	committed = true
+	// The change is committed: a client that disconnects now must not cancel the
+	// notifications and cleanup below.
+	ctx, cancelFollowUp := followUpContext(ctx)
+	defer cancelFollowUp()
 	log.Printf("dispatch_audit: request=%s accepted_by=%d trip_id=%s", requestID, driverUserID, tripID)
 	// Wake the dispatch loop for this request immediately: the request is now
 	// ASSIGNED, so it should stop offering to further drivers without waiting out

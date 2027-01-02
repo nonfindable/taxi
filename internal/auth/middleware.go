@@ -20,6 +20,12 @@ const HeaderDriverID = "X-Driver-Id"
 // botToken is the token of the bot that opened the Mini App (driver or rider bot).
 // If verification or user resolution fails, responds with 401 and aborts.
 func RequireMiniAppAuth(db *sql.DB, botToken string) gin.HandlerFunc {
+	return requireMiniAppAuth(db, botToken, "")
+}
+
+// requireMiniAppAuth is RequireMiniAppAuth with an optional fixed role; empty
+// fixedRole takes the role from users.role.
+func requireMiniAppAuth(db *sql.DB, botToken, fixedRole string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		initData := c.GetHeader(HeaderInitData)
 		if initData == "" {
@@ -38,6 +44,9 @@ func RequireMiniAppAuth(db *sql.DB, botToken string) gin.HandlerFunc {
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "user not found"})
 			return
+		}
+		if fixedRole != "" {
+			role = fixedRole
 		}
 		c.Request = c.Request.WithContext(WithUser(c.Request.Context(), &User{
 			UserID:         userID,
@@ -105,8 +114,11 @@ func RequireDriverAuth(db *sql.DB, driverBotToken string, enableDriverIDHeader b
 }
 
 // RequireRiderAuth uses the rider bot token for verification (e.g. rider Mini App or rider client).
+// The caller always acts as a rider: one person has one users row, and an approved
+// driver's row says role='driver', which must not stop them using their own rides
+// as a passenger. Handlers still check that the trip belongs to this user.
 func RequireRiderAuth(db *sql.DB, riderBotToken string) gin.HandlerFunc {
-	return RequireMiniAppAuth(db, riderBotToken)
+	return requireMiniAppAuth(db, riderBotToken, domain.RoleRider)
 }
 
 // RequireMiniAppAuthDriverOrRider verifies initData against the driver bot token first, then the rider bot token.
