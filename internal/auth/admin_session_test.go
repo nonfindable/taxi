@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -19,7 +20,8 @@ func resetAdminLogin() {
 	ConfigureAdminSessions("")
 	ConfigureAdminCodeSender(nil)
 	adminSessions.mu.Lock()
-	adminSessions.lastSent = time.Time{}
+	adminSessions.sends = nil
+	adminSessions.trusted = nil
 	adminSessions.mu.Unlock()
 	ResetLoginRateLimitersForTest()
 }
@@ -117,9 +119,9 @@ func TestAdminLoginCode_BurnedAfterMaxAttemptsAndExpires(t *testing.T) {
 	}
 	otp := sixDigits.FindString(last)
 	for i := 0; i < AdminLoginCodeMaxAttempts; i++ {
-		VerifyAdminLoginCode("999999x", now)
+		VerifyAdminLoginCode("1.2.3.4", "999999x", now)
 	}
-	if VerifyAdminLoginCode(otp, now) {
+	if VerifyAdminLoginCode("1.2.3.4", otp, now) {
 		t.Fatal("code still valid after max wrong attempts")
 	}
 	// A fresh code expires after the TTL.
@@ -128,7 +130,7 @@ func TestAdminLoginCode_BurnedAfterMaxAttemptsAndExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	otp = sixDigits.FindString(last)
-	if VerifyAdminLoginCode(otp, later.Add(AdminLoginCodeTTL)) {
+	if VerifyAdminLoginCode("1.2.3.4", otp, later.Add(AdminLoginCodeTTL)) {
 		t.Fatal("expired code accepted")
 	}
 }
@@ -149,5 +151,56 @@ func TestAdminLoginCode_DisabledAndSendFailure(t *testing.T) {
 	ConfigureAdminCodeSender(func(context.Context, string) error { ok = true; return nil })
 	if err := RequestAdminLoginCode(context.Background(), "ip", time.Now()); err != nil || !ok {
 		t.Fatalf("retry after failed send: err=%v sent=%v", err, ok)
+	}
+}
+
+func TestAdminLoginCode_StrangersCannotLockAdminOut(t *testing.T) {
+	resetAdminLogin()
+	defer resetAdminLogin()
+	ConfigureAdminSessions(strings.Repeat("k", 40))
+	var last string
+	sent := 0
+	ConfigureAdminCodeSender(func(_ context.Context, text string) error { last = text; sent++; return nil })
+	ctx, now, admin := context.Background(), time.Now(), "10.0.0.1"
+
+	if err := RequestAdminLoginCode(ctx, admin, now); err != nil {
+		t.Fatal(err)
+	}
+	otp := sixDigits.FindString(last)
+	// A stranger's request and wrong guesses leave the admin's code alone, and the
+	// admin's code does not work from the stranger's IP.
+	if err := RequestAdminLoginCode(ctx, "6.6.6.6", now); err != nil {
+		t.Fatal(err)
+	}
+	if theirs := sixDigits.FindString(last); theirs != otp && VerifyAdminLoginCode("6.6.6.6", otp, now) {
+		t.Fatal("admin's code accepted from another IP")
+	}
+	for i := 0; i < 2*AdminLoginCodeMaxAttempts; i++ {
+		VerifyAdminLoginCode("6.6.6.6", "999999x", now)
+	}
+	if !VerifyAdminLoginCode(admin, otp, now) {
+		t.Fatal("admin's code was invalidated by another IP")
+	}
+
+	// Many IPs together are capped...
+	for i := 0; i < 50; i++ {
+		_ = RequestAdminLoginCode(ctx, fmt.Sprintf("7.7.7.%d", i), now)
+	}
+	if sent != AdminLoginCodeMaxPerHour {
+		t.Fatalf("messages sent=%d, want the hourly cap %d", sent, AdminLoginCodeMaxPerHour)
+	}
+	// ...without blocking the IP the admin logs in from, which has its own limit.
+	for i := 1; i < AdminLoginCodeMaxPerIPHour; i++ {
+		now = now.Add(AdminLoginCodeCooldown)
+		if err := RequestAdminLoginCode(ctx, admin, now); err != nil {
+			t.Fatalf("admin request %d blocked: %v", i+1, err)
+		}
+	}
+	var cooldown *AdminCodeCooldownError
+	if err := RequestAdminLoginCode(ctx, admin, now.Add(AdminLoginCodeCooldown)); !errors.As(err, &cooldown) || cooldown.RetryAfter <= 0 {
+		t.Fatalf("per-IP hourly limit: err=%v", err)
+	}
+	if err := RequestAdminLoginCode(ctx, "8.8.8.8", now.Add(time.Hour)); err != nil {
+		t.Fatalf("limits must reset after an hour: %v", err)
 	}
 }

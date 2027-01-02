@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,10 +25,14 @@ import (
 // ADMIN_API_TOKEN (kept for scripts and server-to-server use). No password
 // exists anywhere: nothing to leak into a bundle, a repo or a chat.
 //
-// Brute force: one live code at a time, valid AdminLoginCodeTTL, burned after
-// AdminLoginCodeMaxAttempts wrong guesses from any IP (so 5 tries per 10^6
-// codes), single-use, plus the per-IP AdminAuthFailureLimiter. Sends are
-// spaced by AdminLoginCodeCooldown so the endpoint cannot spam the admin.
+// Abuse: each requesting IP has its own code, and only that IP can redeem it or
+// use up its guesses, so a stranger cannot invalidate the admin's code. A code is
+// valid AdminLoginCodeTTL, single-use, and burned after AdminLoginCodeMaxAttempts
+// wrong guesses. Sends are limited per IP (AdminLoginCodeCooldown,
+// AdminLoginCodeMaxPerIPHour) and across all IPs (AdminLoginCodeMaxPerHour), which
+// bounds both spam to the admin and total guesses (10 codes x 5 tries an hour
+// against 10^6 codes). IPs that logged in within AdminTrustedIPTTL are exempt from
+// the shared limit, so strangers using it up do not lock the admin out.
 //
 // Sessions are stateless: "as1.<expiry unix>.<base64url HMAC>", keyed from
 // ADMIN_API_TOKEN, so rotating that token revokes every session. State lives in
@@ -41,6 +46,10 @@ const (
 	AdminLoginCodeTTL         = 5 * time.Minute
 	AdminLoginCodeMaxAttempts = 5
 	AdminLoginCodeCooldown    = 30 * time.Second
+
+	AdminLoginCodeMaxPerIPHour = 5
+	AdminLoginCodeMaxPerHour   = 10
+	AdminTrustedIPTTL          = 30 * 24 * time.Hour
 )
 
 const adminSessionPrefix = "as1."
@@ -56,14 +65,26 @@ type AdminCodeCooldownError struct{ RetryAfter time.Duration }
 
 func (e *AdminCodeCooldownError) Error() string { return "admin login code sent too recently" }
 
-var adminSessions struct {
-	mu       sync.Mutex
-	key      []byte // nil → admin API not mounted
-	sender   AdminCodeSender
-	codeHash []byte // sha256 of the live code, nil when none
-	codeExp  time.Time
+// adminLoginCode is the live code of one requesting IP.
+type adminLoginCode struct {
+	hash     [sha256.Size]byte
+	exp      time.Time
 	attempts int
-	lastSent time.Time
+}
+
+type adminCodeSend struct {
+	ip      string
+	at      time.Time
+	trusted bool // not counted against AdminLoginCodeMaxPerHour
+}
+
+var adminSessions struct {
+	mu      sync.Mutex
+	key     []byte // nil → admin API not mounted
+	sender  AdminCodeSender
+	codes   map[string]*adminLoginCode // by requesting IP
+	sends   []adminCodeSend            // last hour, oldest first
+	trusted map[string]time.Time       // IP → last successful login
 }
 
 // ConfigureAdminSessions sets the session signing key from the admin API token.
@@ -73,7 +94,7 @@ func ConfigureAdminSessions(adminToken string) {
 	adminSessions.mu.Lock()
 	defer adminSessions.mu.Unlock()
 	adminSessions.key = nil
-	adminSessions.codeHash = nil
+	adminSessions.codes = make(map[string]*adminLoginCode)
 	if adminToken == "" {
 		return
 	}
@@ -96,16 +117,56 @@ func AdminSessionsEnabled() bool {
 	return adminSessions.key != nil && adminSessions.sender != nil
 }
 
-// RequestAdminLoginCode generates a fresh code, replacing any live one, and
-// sends it to the admin. requesterIP is included so an unexpected code tells
-// the admin someone is trying to get in.
+// adminCodeWaitLocked drops expired state and returns how long ip must wait before
+// another code may be sent (0 = now), and whether ip is trusted. Caller holds mu.
+func adminCodeWaitLocked(ip string, now time.Time) (wait time.Duration, trusted bool) {
+	for k, c := range adminSessions.codes {
+		if !now.Before(c.exp) {
+			delete(adminSessions.codes, k)
+		}
+	}
+	for k, at := range adminSessions.trusted {
+		if now.Sub(at) >= AdminTrustedIPTTL {
+			delete(adminSessions.trusted, k)
+		}
+	}
+	for len(adminSessions.sends) > 0 && now.Sub(adminSessions.sends[0].at) >= time.Hour {
+		adminSessions.sends = adminSessions.sends[1:]
+	}
+	_, trusted = adminSessions.trusted[ip]
+
+	var fromIP, shared []time.Time
+	for _, snd := range adminSessions.sends {
+		if snd.ip == ip {
+			fromIP = append(fromIP, snd.at)
+		}
+		if !snd.trusted {
+			shared = append(shared, snd.at)
+		}
+	}
+	if n := len(fromIP); n > 0 {
+		wait = max(wait, AdminLoginCodeCooldown-now.Sub(fromIP[n-1]))
+	}
+	if n := len(fromIP); n >= AdminLoginCodeMaxPerIPHour {
+		wait = max(wait, time.Hour-now.Sub(fromIP[n-AdminLoginCodeMaxPerIPHour]))
+	}
+	if n := len(shared); !trusted && n >= AdminLoginCodeMaxPerHour {
+		wait = max(wait, time.Hour-now.Sub(shared[n-AdminLoginCodeMaxPerHour]))
+	}
+	return wait, trusted
+}
+
+// RequestAdminLoginCode generates a fresh code for requesterIP, replacing that
+// IP's live one, and sends it to the admin. The IP is included so an unexpected
+// code tells the admin someone is trying to get in.
 func RequestAdminLoginCode(ctx context.Context, requesterIP string, now time.Time) error {
 	adminSessions.mu.Lock()
 	if adminSessions.key == nil || adminSessions.sender == nil {
 		adminSessions.mu.Unlock()
 		return ErrAdminLoginDisabled
 	}
-	if wait := AdminLoginCodeCooldown - now.Sub(adminSessions.lastSent); wait > 0 {
+	wait, trusted := adminCodeWaitLocked(requesterIP, now)
+	if wait > 0 {
 		adminSessions.mu.Unlock()
 		return &AdminCodeCooldownError{RetryAfter: wait}
 	}
@@ -115,11 +176,10 @@ func RequestAdminLoginCode(ctx context.Context, requesterIP string, now time.Tim
 		return err
 	}
 	code := fmt.Sprintf("%06d", n.Int64())
-	h := sha256.Sum256([]byte(code))
-	adminSessions.codeHash = h[:]
-	adminSessions.codeExp = now.Add(AdminLoginCodeTTL)
-	adminSessions.attempts = 0
-	adminSessions.lastSent = now
+	live := &adminLoginCode{hash: sha256.Sum256([]byte(code)), exp: now.Add(AdminLoginCodeTTL)}
+	sent := adminCodeSend{ip: requesterIP, at: now, trusted: trusted}
+	adminSessions.codes[requesterIP] = live
+	adminSessions.sends = append(adminSessions.sends, sent)
 	sender := adminSessions.sender
 	adminSessions.mu.Unlock()
 
@@ -128,9 +188,11 @@ func RequestAdminLoginCode(ctx context.Context, requesterIP string, now time.Tim
 	if err := sender(ctx, text); err != nil {
 		// Undelivered code: drop it and allow an immediate retry.
 		adminSessions.mu.Lock()
-		if hmac.Equal(adminSessions.codeHash, h[:]) {
-			adminSessions.codeHash = nil
-			adminSessions.lastSent = time.Time{}
+		if adminSessions.codes[requesterIP] == live {
+			delete(adminSessions.codes, requesterIP)
+		}
+		if i := slices.Index(adminSessions.sends, sent); i >= 0 {
+			adminSessions.sends = slices.Delete(adminSessions.sends, i, i+1)
 		}
 		adminSessions.mu.Unlock()
 		return err
@@ -138,24 +200,32 @@ func RequestAdminLoginCode(ctx context.Context, requesterIP string, now time.Tim
 	return nil
 }
 
-// VerifyAdminLoginCode checks code against the live one. A correct code is
-// consumed; too many wrong guesses burn it.
-func VerifyAdminLoginCode(code string, now time.Time) bool {
+// VerifyAdminLoginCode checks code against the live one requested from ip. A
+// correct code is consumed; too many wrong guesses burn it.
+func VerifyAdminLoginCode(ip, code string, now time.Time) bool {
 	code = strings.TrimSpace(code)
 	adminSessions.mu.Lock()
 	defer adminSessions.mu.Unlock()
-	if adminSessions.codeHash == nil || !now.Before(adminSessions.codeExp) {
-		adminSessions.codeHash = nil
+	live := adminSessions.codes[ip]
+	if live == nil {
 		return false
 	}
-	adminSessions.attempts++
+	if !now.Before(live.exp) {
+		delete(adminSessions.codes, ip)
+		return false
+	}
+	live.attempts++
 	h := sha256.Sum256([]byte(code))
-	if len(code) == 6 && hmac.Equal(h[:], adminSessions.codeHash) {
-		adminSessions.codeHash = nil // single use
+	if len(code) == 6 && hmac.Equal(h[:], live.hash[:]) {
+		delete(adminSessions.codes, ip) // single use
+		if adminSessions.trusted == nil {
+			adminSessions.trusted = make(map[string]time.Time)
+		}
+		adminSessions.trusted[ip] = now
 		return true
 	}
-	if adminSessions.attempts >= AdminLoginCodeMaxAttempts {
-		adminSessions.codeHash = nil
+	if live.attempts >= AdminLoginCodeMaxAttempts {
+		delete(adminSessions.codes, ip)
 	}
 	return false
 }

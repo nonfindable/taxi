@@ -274,6 +274,10 @@ func (s *TripService) StartTrip(ctx context.Context, tripID string, driverUserID
 		}
 		return nil, domain.ErrInvalidTransition
 	}
+	// The change is committed: a client that disconnects now must not cancel the
+	// notifications and cleanup below.
+	ctx, cancelFollowUp := followUpContext(ctx)
+	defer cancelFollowUp()
 	var riderUserID int64
 	_ = s.db.QueryRowContext(ctx, `SELECT rider_user_id FROM trips WHERE id = ?1`, tripID).Scan(&riderUserID)
 	if riderUserID != 0 && !ShouldSkipRiderTripTelegramNotify(ctx, s.db, riderUserID) {
@@ -455,6 +459,10 @@ func (s *TripService) MarkArrivedWithOpts(ctx context.Context, tripID string, dr
 		log.Printf("trip_service: mark_arrived_reject trip_id=%s driver_user_id=%d reason=update_affected_zero_rows status_after=%s", tripID, driverUserID, current)
 		return nil, domain.ErrInvalidTransition
 	}
+	// The change is committed: a client that disconnects now must not cancel the
+	// notifications and cleanup below.
+	ctx, cancelFollowUp := followUpContext(ctx)
+	defer cancelFollowUp()
 	riderUserID := s.markArrivedNotifyEnterAndSend(ctx, tripID, driverUserID)
 	if s.hub != nil {
 		s.hub.BroadcastToTrip(tripID, ws.Event{
@@ -987,6 +995,10 @@ func (s *TripService) FinishTrip(ctx context.Context, tripID string, driverUserI
 		return nil, fmt.Errorf("trip finish commit: %w", err)
 	}
 	committed = true
+	// The change is committed: a client that disconnects now must not cancel the
+	// notifications and cleanup below.
+	ctx, cancelFollowUp := followUpContext(ctx)
+	defer cancelFollowUp()
 	summary := formatTripSummary(distanceM, fareAmount, riderBonusUsed)
 	var riderTelegramID, driverTelegramID int64
 	_ = s.db.QueryRowContext(ctx, `SELECT telegram_id FROM users WHERE id = ?1`, riderUserID).Scan(&riderTelegramID)
@@ -1149,6 +1161,10 @@ func (s *TripService) CancelByDriver(ctx context.Context, tripID string, driverU
 		}
 		return nil, domain.ErrInvalidTransition
 	}
+	// The change is committed: a client that disconnects now must not cancel the
+	// notifications and cleanup below.
+	ctx, cancelFollowUp := followUpContext(ctx)
+	defer cancelFollowUp()
 	requeued := requeuedID != ""
 	if requeued {
 		if s.OnRequestRequeued != nil {
@@ -1229,6 +1245,10 @@ func (s *TripService) CancelByRider(ctx context.Context, tripID string, riderUse
 		}
 		return nil, domain.ErrInvalidTransition
 	}
+	// The change is committed: a client that disconnects now must not cancel the
+	// notifications and cleanup below.
+	ctx, cancelFollowUp := followUpContext(ctx)
+	defer cancelFollowUp()
 	if driverUserID != 0 && !ShouldSkipDriverTripTelegramNotify(ctx, s.db, driverUserID) {
 		var telegramID int64
 		if err := s.db.QueryRowContext(ctx, `SELECT telegram_id FROM users WHERE id = ?1`, driverUserID).Scan(&telegramID); err == nil && telegramID != 0 {

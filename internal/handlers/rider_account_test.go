@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -27,6 +28,7 @@ func setupRiderAccountDB(t *testing.T, name string) *sql.DB {
 			body TEXT,
 			created_at TEXT NOT NULL DEFAULT (datetime('now'))
 		)`,
+		`CREATE TABLE drivers (user_id INTEGER PRIMARY KEY, phone TEXT, verification_status TEXT, balance INTEGER NOT NULL DEFAULT 0)`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
@@ -173,5 +175,50 @@ func TestRiderAccount_Delete_NoBearer401(t *testing.T) {
 	rr := doDelete(r, "/v1/rider/account", "")
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d want 401 body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+// Rider and driver share one users row: deleting the rider account must not
+// strand the driver account.
+func TestRiderAccount_Delete_WhenAlsoDriver(t *testing.T) {
+	for _, tc := range []struct {
+		name, driver, trip string
+		wantCode           int
+		wantTelegramID     int64
+	}{
+		{"keeps driver link", `INSERT INTO drivers VALUES (1, '+998901112233', 'approved', 5000)`, "", http.StatusOK, 999001},
+		{"empty driver row is not an account", `INSERT INTO drivers (user_id) VALUES (1)`, "", http.StatusOK, -1},
+		{"blocked while driving", `INSERT INTO drivers VALUES (1, '+998901112233', 'approved', 5000)`,
+			`INSERT INTO trips (id, request_id, driver_user_id, rider_user_id, status) VALUES ('t', 'r', 1, 7, 'STARTED')`, http.StatusConflict, 999001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRiderAccountDB(t, "rider_account_driver_"+strings.ReplaceAll(tc.name, " ", "_"))
+			defer db.Close()
+			seedRiderLegalAndUser(t, db, 1)
+			for _, q := range []string{tc.driver, tc.trip} {
+				if _, err := db.Exec(q); q != "" && err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, _, tokens := newRiderAccountTestEngine(t, db)
+			pair, err := tokens.Issue(context.Background(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rr := doDelete(r, "/v1/rider/account", pair.AccessToken); rr.Code != tc.wantCode {
+				t.Fatalf("status=%d want %d body=%s", rr.Code, tc.wantCode, rr.Body.String())
+			}
+			var tgID int64
+			var phone sql.NullString
+			if err := db.QueryRow(`SELECT telegram_id, phone FROM users WHERE id = 1`).Scan(&tgID, &phone); err != nil {
+				t.Fatal(err)
+			}
+			if tgID != tc.wantTelegramID {
+				t.Fatalf("telegram_id=%d want %d", tgID, tc.wantTelegramID)
+			}
+			if erased := phone.String == ""; erased != (tc.wantCode == http.StatusOK) {
+				t.Fatalf("users.phone=%q after status %d", phone.String, tc.wantCode)
+			}
+		})
 	}
 }

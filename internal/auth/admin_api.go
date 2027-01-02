@@ -93,7 +93,7 @@ func AdminRequestCodeHandler() gin.HandlerFunc {
 		case errors.Is(err, ErrAdminLoginDisabled):
 			c.JSON(http.StatusNotFound, gin.H{"error": "admin dashboard login is not configured (ADMIN_BOT_TOKEN and ADMIN_ID)"})
 		case errors.As(err, &cooldown):
-			AbortRateLimited(c, cooldown.RetryAfter, gin.H{"error": "a code was just sent; wait before requesting another"})
+			AbortRateLimited(c, cooldown.RetryAfter, gin.H{"error": "too many login codes requested; wait before requesting another"})
 		default:
 			log.Printf("admin_auth: send login code: %v", err)
 			c.JSON(http.StatusBadGateway, gin.H{"error": "could not send the code via the admin bot; has the admin started the bot?"})
@@ -120,7 +120,7 @@ func AdminVerifyCodeHandler() gin.HandlerFunc {
 		}
 		_ = c.ShouldBindJSON(&body)
 		now := time.Now()
-		if !VerifyAdminLoginCode(body.Code, now) {
+		if !VerifyAdminLoginCode(ip, body.Code, now) {
 			AdminAuthFailureLimiter.Allow(ip)
 			log.Printf("admin_audit: action=dashboard_login_failed remote_ip=%s", ip)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired code"})

@@ -811,6 +811,7 @@ func handleDestinationWebAppData(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.C
 
 const (
 	riderDestinationLockedMsg     = "ℹ️ Буюртма аллақачон тасдиқланган, манзилни ўзгартириб бўлмайди.\n\nБошқа манзил керак бўлса, «❌ Бекор қилиш» тугмасини босиб, янги буюртма беринг."
+	riderConfirmFailedMsg         = "❌ Сўров юборилмади.\n\nИлтимос, қайта уриниб кўринг."
 	riderDestinationSaveFailedMsg = "❌ Манзилни сақлаб бўлмади.\n\nИлтимос, қайта уриниб кўринг."
 )
 
@@ -943,16 +944,22 @@ func handleRequestConfirmCallback(bot *tgbotapi.BotAPI, db *sql.DB, cfg *config.
 	// Only the first confirm dispatches. The `destination_confirmed = 0` guard
 	// makes a double tap a no-op instead of resetting the TTL and spawning a
 	// second dispatch loop for the same request.
-	res, _ := db.ExecContext(context.Background(), `
+	res, err := db.ExecContext(context.Background(), `
 		UPDATE ride_requests SET destination_confirmed = 1, expires_at = datetime('now', ?4)
 		WHERE id = ?1 AND rider_user_id = ?2 AND status = ?3
 		  AND COALESCE(destination_confirmed, 0) = 0`,
 		requestID, riderUserID, domain.RequestStatusPending, confirmTTL)
-	firstConfirm := false
-	if res != nil {
-		if n, _ := res.RowsAffected(); n == 1 {
-			firstConfirm = true
-		}
+	if err != nil {
+		log.Printf("rider: confirm request=%s: %v", requestID, err)
+		send(bot, q.Message.Chat.ID, riderConfirmFailedMsg)
+		return
+	}
+	n, _ := res.RowsAffected()
+	firstConfirm := n == 1
+	if !firstConfirm && !requestDestinationConfirmed(context.Background(), db, requestID, riderUserID) {
+		// Not a repeated tap: the request was cancelled or taken since it was read above.
+		send(bot, q.Message.Chat.ID, riderConfirmFailedMsg)
+		return
 	}
 	if firstConfirm && matchService != nil {
 		if err := matchService.BroadcastRequest(context.Background(), requestID); err != nil {

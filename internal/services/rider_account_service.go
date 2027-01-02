@@ -7,12 +7,14 @@ import (
 	"log"
 	"strings"
 
+	"taxi-mvp/internal/accounting"
 	"taxi-mvp/internal/domain"
 )
 
 // ErrRiderAccountActiveTrip is returned when deletion is requested while a trip
-// is WAITING/ARRIVED/STARTED. The rider must finish or cancel it first — pulling
-// the account out from under a live trip would strand the assigned driver.
+// is WAITING/ARRIVED/STARTED, whether the person is its passenger or its driver.
+// They must finish or cancel it first — pulling the account out from under a live
+// trip would strand the other side.
 var ErrRiderAccountActiveTrip = errors.New("rider_account: active trip in progress")
 
 // DeleteAccount implements DELETE /v1/rider/account (Google Play requires an
@@ -26,6 +28,9 @@ var ErrRiderAccountActiveTrip = errors.New("rider_account: active trip in progre
 //     column is UNIQUE NOT NULL, and the negative sentinel cannot collide with a
 //     real Telegram id, so the Telegram link is severed and the bots stop
 //     recognizing the person).
+//     Exception: when the person also has a driver account, telegram_id is kept.
+//     Rider and driver share this row, and cutting the link would leave a driver
+//     with a balance who cannot use the bot or register again with their phone.
 //   - rider_login_codes for the phone are deleted (they key on the phone).
 //   - rider_app_notifications for the user are deleted.
 //   - every rider auth session is revoked and users.rider_token_version is
@@ -44,25 +49,37 @@ func (s *RiderAuthService) DeleteAccount(ctx context.Context, userID int64) erro
 		return ErrRiderAuthInternal
 	}
 
-	// Precondition outside the tx: no live trip.
-	var activeTripID string
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id FROM trips
-		WHERE rider_user_id = ?1 AND status IN (?2, ?3, ?4)
-		LIMIT 1`,
-		userID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&activeTripID)
-	if err == nil && strings.TrimSpace(activeTripID) != "" {
-		return ErrRiderAccountActiveTrip
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return ErrRiderAuthInternal
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Write lock first, so a driver accepting this rider's request cannot create a
+	// trip between the check below and the commit.
+	tx, err := accounting.BeginImmediateTx(ctx, s.db, "users")
 	if err != nil {
 		return ErrRiderAuthInternal
 	}
 	defer tx.Rollback()
+
+	// No live trip, as passenger or as driver.
+	var activeTripID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM trips
+		WHERE (rider_user_id = ?1 OR driver_user_id = ?1) AND status IN (?2, ?3, ?4)
+		LIMIT 1`,
+		userID, domain.TripStatusWaiting, domain.TripStatusArrived, domain.TripStatusStarted).Scan(&activeTripID)
+	if err == nil {
+		return ErrRiderAccountActiveTrip
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return ErrRiderAuthInternal
+	}
+
+	// Opening the driver bot once creates an empty drivers row; one that is approved
+	// or has a phone is a real driver account or application.
+	var hasDriverAccount bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM drivers WHERE user_id = ?1
+			AND (TRIM(COALESCE(phone, '')) != '' OR verification_status = 'approved'))`,
+		userID).Scan(&hasDriverAccount); err != nil {
+		return ErrRiderAuthInternal
+	}
 
 	var phone sql.NullString
 	if err := tx.QueryRowContext(ctx, `
@@ -73,9 +90,12 @@ func (s *RiderAuthService) DeleteAccount(ctx context.Context, userID int64) erro
 
 	// Sever identity. -id is unique per row, so repeated deletions cannot collide.
 	// Do not require users.role=rider — dual-bot accounts often have role=driver.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE users SET phone = NULL, name = NULL, telegram_id = -id
-		WHERE id = ?1`, userID); err != nil {
+	eraseIdentitySQL := `UPDATE users SET phone = NULL, name = NULL, telegram_id = -id WHERE id = ?1`
+	if hasDriverAccount {
+		// The driver account still needs its Telegram link.
+		eraseIdentitySQL = `UPDATE users SET phone = NULL, name = NULL WHERE id = ?1`
+	}
+	if _, err := tx.ExecContext(ctx, eraseIdentitySQL, userID); err != nil {
 		return ErrRiderAuthInternal
 	}
 	if phone.Valid && strings.TrimSpace(phone.String) != "" {
@@ -109,7 +129,7 @@ func (s *RiderAuthService) DeleteAccount(ctx context.Context, userID int64) erro
 		return ErrRiderAuthInternal
 	}
 	// user id only — the whole point is that nothing identifying remains.
-	log.Printf("rider_account: deleted user_id=%d", userID)
+	log.Printf("rider_account: deleted user_id=%d driver_account_kept=%t", userID, hasDriverAccount)
 	// Close live trip sockets and drop pending WS tickets.
 	s.notifySessionsRevoked(userID)
 	return nil

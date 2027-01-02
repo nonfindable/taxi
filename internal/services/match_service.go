@@ -657,9 +657,13 @@ func (s *MatchService) PulseDriverOnlineKnownFree(ctx context.Context, driverUse
 	// last_seen_at always changes, so a matched row yields RowsAffected == 1. That
 	// lets us read manual_offline from the update's effect (0 rows == manually
 	// offline) instead of a second SELECT.
-	res, _ := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE drivers SET is_active = 1, last_seen_at = ?1
 		WHERE user_id = ?2 AND COALESCE(manual_offline, 0) = 0`, nowStr, driverUserID)
+	if err != nil {
+		log.Printf("match_service: mark driver %d online: %v", driverUserID, err)
+		return
+	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return // manually offline: leave is_active as-is and do not notify
 	}
@@ -687,10 +691,10 @@ func (s *MatchService) SpawnNotifyDriverOfPendingRequests(ctx context.Context, d
 		return
 	}
 	s.lastNotifyRun.Store(driverUserID, time.Now())
-	go func() {
+	safe.Go("notify_driver_pending_requests", func() {
 		defer s.notifyInFlight.Delete(driverUserID)
 		s.NotifyDriverOfPendingRequests(ctx, driverUserID)
-	}()
+	})
 }
 
 // CleanupCancelledRequestOffers closes driver offers after a request is cancelled: deletes Telegram
